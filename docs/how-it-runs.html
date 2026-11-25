@@ -1,0 +1,368 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rknn_pipeline 是怎么跑起来的 —— Python 视角</title>
+<style>
+  :root {
+    --bg: #0f1114;
+    --ink: #e8eaed;
+    --muted: #9aa0a8;
+    --hair: rgba(255,255,255,.10);
+    --accent: #d4a017;
+    --mono: "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+    --sans: "PingFang SC", "Noto Sans SC", "Helvetica Neue", sans-serif;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--sans);
+    font-size: 16px;
+    line-height: 1.65;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 980px; margin: 0 auto; padding: 48px 28px 80px; }
+  header { border-bottom: 1px solid var(--hair); padding-bottom: 28px; margin-bottom: 36px; }
+  .kicker {
+    font-family: var(--mono);
+    font-size: 12px;
+    letter-spacing: .08em;
+    color: var(--muted);
+    text-transform: uppercase;
+  }
+  h1 {
+    font-size: 34px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    line-height: 1.15;
+    margin: 10px 0 12px;
+  }
+  .lede { color: var(--muted); max-width: 62ch; }
+  section { margin: 44px 0; }
+  h2 {
+    font-size: 13px;
+    font-family: var(--mono);
+    letter-spacing: .08em;
+    color: var(--accent);
+    font-weight: 500;
+    margin-bottom: 16px;
+    text-transform: uppercase;
+  }
+  h2::before { content: "§ "; color: var(--muted); }
+  p { max-width: 68ch; margin-bottom: 14px; }
+  p code, li code, td code {
+    font-family: var(--mono);
+    font-size: 0.88em;
+    background: rgba(255,255,255,.06);
+    padding: 1px 5px;
+    border-radius: 2px;
+  }
+  ul, ol { padding-left: 1.4em; max-width: 68ch; }
+  li { margin-bottom: 6px; }
+  table { border-collapse: collapse; width: 100%; margin: 18px 0 8px; font-size: 14px; }
+  th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--hair); vertical-align: top; }
+  th {
+    font-family: var(--mono);
+    font-size: 11px;
+    letter-spacing: .06em;
+    color: var(--muted);
+    font-weight: 500;
+    text-transform: uppercase;
+  }
+  tr:last-child td { border-bottom: none; }
+  .pre {
+    font-family: var(--mono);
+    font-size: 13px;
+    line-height: 1.6;
+    background: #15181c;
+    border: 1px solid var(--hair);
+    padding: 16px 18px;
+    overflow-x: auto;
+    margin: 16px 0;
+    white-space: pre;
+  }
+  .pre .c { color: var(--muted); }
+  .pre .k { color: var(--accent); }
+  figure { margin: 20px 0; }
+  figcaption {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--muted);
+    margin-top: 10px;
+    letter-spacing: .02em;
+  }
+  .note {
+    border-left: 2px solid var(--accent);
+    padding: 4px 0 4px 16px;
+    color: var(--muted);
+    margin: 18px 0;
+    max-width: 66ch;
+  }
+  footer {
+    margin-top: 64px;
+    padding-top: 20px;
+    border-top: 1px solid var(--hair);
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--muted);
+    letter-spacing: .04em;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <div class="kicker">rknn_pipeline / how it runs</div>
+  <h1>这份 C++ 代码是怎么跑起来的</h1>
+  <p class="lede">
+    写给只会 Python 的读者。核心心智模型一句话：
+    <strong>它就是一个「没有 GIL 的 Python 多线程脚本」，只是要先编译成原生二进制。</strong>
+    下面从双击 <code>run_pipeline</code> 那一刻讲到进程退出，每个阶段都给 Python 伪代码对照。
+  </p>
+</header>
+
+<section>
+  <h2>先解决最大的差异：编译 vs 解释</h2>
+  <p>
+    Python 脚本是「边读边执行」，解释器帮你兜了一切。C++ 是先编译后运行：
+    <code>tools/build_board.sh</code> 调 cmake + make，把 30 来个源文件翻译成
+    板上 CPU 直接执行的机器码，产物就是一个可执行文件
+    <code>build-native/run_pipeline</code>——相当于你拿到一个「打包好的 app」。
+  </p>
+  <div class="pre"><span class="c"># 板上两条命令,相当于 python main.py 的「预处理版」</span>
+bash tools/build_board.sh                          <span class="c"># = 编译,只改了代码才需要重跑</span>
+./build-native/run_pipeline --config configs/pipeline.yaml   <span class="c"># = 运行</span></div>
+  <p>
+    代价是「改代码要重编译」，回报是「快 10–100 倍 + 没有 GIL」。
+    Python 里 <code>threading.Thread</code> 同一时刻只有一个线程在跑字节码；
+    C++ 的 <code>std::thread</code> 是真的操作系统线程，8 个线程真的同时跑在 8 个核上。
+    这就是为什么解码、RGA、推理、后处理、监控能真正并行。
+  </p>
+</section>
+
+<section>
+  <h2>一张地图：文件与角色</h2>
+  <table>
+    <tr><th>文件 / 目录</th><th>Python 心里的对应物</th><th>它干什么</th></tr>
+    <tr><td><code>apps/run_pipeline.cc</code></td><td><code>main.py</code></td><td>解析命令行参数，组装 Pipeline，调用 run()</td></tr>
+    <tr><td><code>src/core/pipeline.cc</code></td><td><code>pipeline.py</code></td><td>总指挥：读 yaml、加载模型、起线程、跑解码循环</td></tr>
+    <tr><td><code>src/utils/yaml.cc</code></td><td><code>yaml.safe_load</code></td><td>手写的迷你 yaml 解析（不想引第三方库）</td></tr>
+    <tr><td><code>src/source/mpp_decoder.cc</code></td><td><code>cv2.VideoCapture</code> 的硬解版</td><td>调 RK3588 的 MPP 硬件解码器，产出 NV12 帧</td></tr>
+    <tr><td><code>src/dispatcher/dispatcher.h</code></td><td>发布-订阅的 broker</td><td>一帧扇出给所有订阅模型</td></tr>
+    <tr><td><code>src/scheduler/*.h</code></td><td>三个 worker 池</td><td>RGA 预处理 / NPU 推理 / 后处理</td></tr>
+    <tr><td><code>src/infer/rknn_det.cc</code></td><td><code>rknn-python</code> 的 C 版</td><td>加载 .rknn、填输入、rknn_run 拿输出</td></tr>
+    <tr><td><code>src/aggregator/aggregator.h</code></td><td><code>{model: 最新结果}</code> 字典</td><td>多模型结果汇聚（latest / window）</td></tr>
+    <tr><td><code>src/sink/sink.h</code></td><td>画框 + <code>ffmpeg</code> 写 mp4</td><td>NV12 上画 overlay，管道给 ffmpeg 编码</td></tr>
+    <tr><td><code>src/monitor/*</code></td><td>每秒 print 指标的线程</td><td>温度 / fps / 耗时 p95，写 jsonl</td></tr>
+  </table>
+  <p>
+    后缀名规则一目了然：<code>.h</code> 是「声明」（这个类有什么、函数长什么样），
+    <code>.cc</code> 是「实现」（具体怎么干）。Python 没有这一层区分——它全在 .py 里。
+  </p>
+</section>
+
+<section>
+  <h2>程序生命周期：从 main() 到退出</h2>
+  <figure>
+    <svg viewBox="0 0 920 380" xmlns="http://www.w3.org/2000/svg" font-family="SF Mono, Menlo, monospace" font-size="12">
+      <defs>
+        <marker id="ar" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+          <path d="M0,0 L8,4 L0,8 z" fill="#9aa0a8"/>
+        </marker>
+      </defs>
+      <!-- main thread steps -->
+      <g>
+        <rect x="16"  y="40" width="130" height="46" fill="none" stroke="rgba(255,255,255,.25)"/>
+        <text x="81"  y="60" fill="#e8eaed" text-anchor="middle">解析 --config</text>
+        <text x="81"  y="76" fill="#9aa0a8" text-anchor="middle" font-size="11">main()</text>
+        <rect x="176" y="40" width="130" height="46" fill="none" stroke="rgba(255,255,255,.25)"/>
+        <text x="241" y="60" fill="#e8eaed" text-anchor="middle">load_yaml</text>
+        <text x="241" y="76" fill="#9aa0a8" text-anchor="middle" font-size="11">读 3 个模型配置</text>
+        <rect x="336" y="40" width="130" height="46" fill="none" stroke="rgba(255,255,255,.25)"/>
+        <text x="401" y="60" fill="#e8eaed" text-anchor="middle">加载 .rknn</text>
+        <text x="401" y="76" fill="#9aa0a8" text-anchor="middle" font-size="11">NPU 上下文 ×3</text>
+        <rect x="496" y="40" width="130" height="46" fill="none" stroke="#d4a017"/>
+        <text x="561" y="60" fill="#e8eaed" text-anchor="middle">setup()</text>
+        <text x="561" y="76" fill="#9aa0a8" text-anchor="middle" font-size="11">创建订阅者+起线程</text>
+        <rect x="656" y="40" width="130" height="46" fill="none" stroke="#d4a017"/>
+        <text x="721" y="60" fill="#e8eaed" text-anchor="middle">run() 阻塞</text>
+        <text x="721" y="76" fill="#9aa0a8" text-anchor="middle" font-size="11">等解码线程结束</text>
+        <rect x="816" y="40" width="88" height="46" fill="none" stroke="rgba(255,255,255,.25)"/>
+        <text x="860" y="60" fill="#e8eaed" text-anchor="middle">排空+停止</text>
+        <text x="860" y="76" fill="#9aa0a8" text-anchor="middle" font-size="11">exit 0</text>
+        <line x1="146" y1="63" x2="172" y2="63" stroke="#9aa0a8" marker-end="url(#ar)"/>
+        <line x1="306" y1="63" x2="332" y2="63" stroke="#9aa0a8" marker-end="url(#ar)"/>
+        <line x1="466" y1="63" x2="492" y2="63" stroke="#9aa0a8" marker-end="url(#ar)"/>
+        <line x1="626" y1="63" x2="652" y2="63" stroke="#9aa0a8" marker-end="url(#ar)"/>
+        <line x1="786" y1="63" x2="812" y2="63" stroke="#9aa0a8" marker-end="url(#ar)"/>
+      </g>
+      <!-- parallel zone -->
+      <rect x="16" y="130" width="888" height="220" fill="none" stroke="rgba(255,255,255,.14)" stroke-dasharray="4 4"/>
+      <text x="30" y="152" fill="#d4a017" font-size="12" letter-spacing="1">run() 期间并行存在的线程(真的同时在跑,没有 GIL)</text>
+      <!-- threads -->
+      <g>
+        <rect x="36"  y="170" width="200" height="66" fill="none" stroke="rgba(255,255,255,.25)"/>
+        <text x="136" y="192" fill="#e8eaed" text-anchor="middle">解码线程 ×1</text>
+        <text x="136" y="210" fill="#9aa0a8" text-anchor="middle" font-size="11">MPP next() → dispatch()</text>
+        <text x="136" y="226" fill="#9aa0a8" text-anchor="middle" font-size="11">绑 A55[0] · 生产者</text>
+
+        <rect x="266" y="170" width="180" height="66" fill="none" stroke="rgba(255,255,255,.25)"/>
+        <text x="356" y="192" fill="#e8eaed" text-anchor="middle">RGA ×3</text>
+        <text x="356" y="210" fill="#9aa0a8" text-anchor="middle" font-size="11">每模型一条</text>
+        <text x="356" y="226" fill="#9aa0a8" text-anchor="middle" font-size="11">letterbox 写 NPU 输入</text>
+
+        <rect x="476" y="170" width="180" height="66" fill="none" stroke="rgba(255,255,255,.25)"/>
+        <text x="566" y="192" fill="#e8eaed" text-anchor="middle">NPU worker ×3</text>
+        <text x="566" y="210" fill="#9aa0a8" text-anchor="middle" font-size="11">rknn_run(锁内)</text>
+        <text x="566" y="226" fill="#9aa0a8" text-anchor="middle" font-size="11">拷出输出快照</text>
+
+        <rect x="686" y="170" width="200" height="66" fill="none" stroke="rgba(255,255,255,.25)"/>
+        <text x="786" y="192" fill="#e8eaed" text-anchor="middle">Post ×n + Monitor ×1</text>
+        <text x="786" y="210" fill="#9aa0a8" text-anchor="middle" font-size="11">argmax / NMS → 聚合</text>
+        <text x="786" y="226" fill="#9aa0a8" text-anchor="middle" font-size="11">每秒打点 jsonl</text>
+      </g>
+      <text x="480" y="290" fill="#9aa0a8" text-anchor="middle" font-size="12">它们只通过三条有界队列说话:q_npu / q_post / 每模型订阅队列</text>
+      <text x="480" y="316" fill="#9aa0a8" text-anchor="middle" font-size="12">解码结束 → stop_all() 让 pop 返回 False → 各线程 while 循环自然退出 → join 回 main</text>
+    </svg>
+    <figcaption>图 1 · main 线程串行做完准备工作后阻塞在 run();真正的流水线活在下面那排线程里。</figcaption>
+  </figure>
+</section>
+
+<section>
+  <h2>用 Python 伪代码读 main()</h2>
+  <p><code>apps/run_pipeline.cc</code> 的 main 去掉报错处理，逻辑就这么点：</p>
+  <div class="pre"><span class="c"># 伪代码:apps/run_pipeline.cc</span>
+<span class="k">if</span> __name__ == <span class="k">"__main__"</span>:
+    cfg = parse_cli()                    <span class="c"># --config --video --model a=path ...</span>
+    pipe = Pipeline(cfg)
+    <span class="k">if</span> cfg.config: pipe.load_yaml(cfg.config)   <span class="c"># yaml 只覆盖没在命令行给的字段</span>
+    pipe.setup()                         <span class="c"># 加载模型+创建订阅者+起所有 worker 线程</span>
+    <span class="k">return</span> pipe.run()                    <span class="c"># 起解码线程,然后 join 等它跑完</span></div>
+  <p>
+    <code>Pipeline</code> 类 ≈ 一个大的 dataclass + 方法。
+    C++ 构造函数 <code>Pipeline(cfg)</code> 和 Python <code>__init__</code> 一个意思；
+    析构会在对象出作用域时自动调——相当于每个对象自带 <code>with</code> 块。
+  </p>
+</section>
+
+<section>
+  <h2>核心循环:decode_loop</h2>
+  <div class="pre"><span class="c"># 伪代码:pipeline.cc 的 decode_loop(在独立线程里)</span>
+<span class="k">def</span> decode_loop(self):
+    <span class="k">while</span> self.running:
+        df = self.decoder.next()          <span class="c"># MPP 硬解一帧,拿 NV12 的 dma-buf fd</span>
+        <span class="k">if</span> df <span class="k">is</span> <span class="k">None</span>: <span class="k">break</span>              <span class="c"># 视频播完了</span>
+        frame = Frame.share(df)           <span class="c"># 包成带引用计数的句柄,ref=1</span>
+        keep = frame <span class="k">if</span> self.want_out <span class="k">else</span> <span class="k">None</span>   <span class="c"># 要写视频就多持一份</span>
+        self.dispatcher.dispatch(frame)   <span class="c"># 扇出:每个订阅模型 ref+1,解码线程那份还掉</span>
+        <span class="k">if</span> keep:
+            joined = self.aggregator.latest_if_newer(self.last_ver)
+            <span class="k">if</span> joined:                    <span class="c"># 任一模型有新结果才重画</span>
+                self.sink.write(keep, joined)
+        <span class="k">if</span> self.max_frames <span class="k">and</span> self.sent >= self.max_frames: <span class="k">break</span>
+    self.dispatcher.stop_all()            <span class="c"># 关队列 → 各 worker 的 pop() 返回 False</span>
+    wait_until(npu_q.empty <span class="k">and</span> post_q.empty, timeout=5)   <span class="c"># 排空尾巴,别丢最后几帧</span></div>
+  <p>
+    注意 <code>latest_if_newer</code> 这个细节：Sink 不是每帧都画，
+    而是「有模型出了新结果」才画。视频 30fps 但推理只有 ~50fps 混合吞吐时，
+    这样做避免重复拷贝几 MB 的 mask。
+  </p>
+</section>
+
+<section>
+  <h2>worker 的样子:所有线程长一个样</h2>
+  <p>RGA、NPU、Post 三种 worker 全是同一个模板——「循环取任务 → 干活 → 丢给下一站」：</p>
+  <div class="pre"><span class="c"># 伪代码:通用 worker(npu_exec.h 的 worker)</span>
+<span class="k">def</span> npu_worker(self, cpu_id):
+    pin_to_cpu(cpu_id)                    <span class="c"># os.sched_setaffinity,绑到 A76 大核</span>
+    <span class="k">while</span> self.running:
+        job = self.npu_q.pop()            <span class="c"># 阻塞等,像 queue.Queue.get()</span>
+        <span class="k">if</span> job <span class="k">is</span> <span class="k">None</span>: <span class="k">break</span>             <span class="c"># stop() 了</span>
+        sess = job.session                <span class="c"># 这个任务属于哪个模型</span>
+        <span class="k">with</span> sess.run_mu:                 <span class="c"># threading.Lock:同模型串行</span>
+            ok = sess.det.run()           <span class="c"># rknn_run,零拷贝填好输入</span>
+            <span class="k">if</span> ok: snapshot = copy(sess.outputs)  <span class="c"># 锁内拷贝,防下一帧覆盖</span>
+        self.post_q.push(PostJob(...))    <span class="c"># frame 引用在 release 后归还 MPP</span></div>
+  <p>
+    「<code>with lock:</code> 锁内把输出 memcpy 出来」是整个系统里最关键的一处 Python 直译不了的地方：
+    NPU 的输出 buffer 是所有帧共用的同一块内存，下一帧推理会覆盖它，
+    所以必须在持锁期间把结果抄走。Python 里你很少想「这块内存谁还能改」，
+    C++ 里这是日常。
+  </p>
+</section>
+
+<section>
+  <h2>C++ → Python 概念对照</h2>
+  <table>
+    <tr><th>C++ 里看到的</th><th>Python 里的等价物</th><th>一句话</th></tr>
+    <tr><td><code>struct ModelConfig</code></td><td><code>@dataclass</code></td><td>纯数据类，无行为</td></tr>
+    <tr><td><code>std::vector&lt;T&gt;</code></td><td><code>list</code></td><td>连续内存数组，越界不报错而是 UB（要小心）</td></tr>
+    <tr><td><code>std::map / unordered_map</code></td><td><code>dict</code></td><td>model_id → session 的查找</td></tr>
+    <tr><td><code>std::unique_ptr&lt;RknnDetector&gt;</code></td><td>普通变量引用</td><td>唯一所有权，出作用域自动 delete</td></tr>
+    <tr><td><code>std::shared_ptr&lt;atomic&lt;int&gt;&gt;</code></td><td>引用计数（gc 的底层）</td><td>Frame 用它做「几个人还拿着这块显存」</td></tr>
+    <tr><td><code>std::thread + lambda</code></td><td><code>Thread(target=lambda: ...)</code></td><td>真并行，无 GIL</td></tr>
+    <tr><td><code>std::mutex + lock_guard</code></td><td><code>with threading.Lock():</code></td><td>lock_guard 出作用域自动解锁 = with</td></tr>
+    <tr><td><code>std::condition_variable</code></td><td><code>queue.Queue</code> 内部的睡眠/唤醒</td><td>pop() 没数据就睡，push 唤醒</td></tr>
+    <tr><td><code>template&lt;typename T&gt; BoundedQueue</code></td><td><code>Generic[T]</code> / <code>Queue[T]</code></td><td>编译期生成各类型的队列代码</td></tr>
+    <tr><td><code>memcpy</code></td><td><code>b.copy()</code>（bytes）</td><td>纯内存块抄写，没有对象概念</td></tr>
+    <tr><td><code>uint8_t / int8_t / float</code></td><td><code>np.uint8 / int8 / float32</code></td><td>固定宽度整数，溢出会回绕</td></tr>
+    <tr><td>头文件 <code>.h</code></td><td>没有对应物</td><td>声明清单，编译器先看它对接口</td></tr>
+  </table>
+</section>
+
+<section>
+  <h2>内存这根弦:Frame 的引用计数</h2>
+  <p>
+    Python 的 gc 全自动。这里因为一帧 NV12 是 3MB 的硬件显存（dma-buf），
+    而且解码器的 buffer 池有限——消费者用完不还，解码器就没 buffer 可用，直接卡死。
+    所以 Frame 显式数引用：
+  </p>
+  <div class="pre">解码产出        ref=1
+dispatch ×3    ref=4   <span class="c"># det/pose/seg 各 +1</span>
+解码线程还      ref=3
+RGA 用完推 NPU  各自-1   <span class="c"># 全到 0 → mpp_frame_deinit,还回 buffer 池</span></div>
+  <p>
+    队列满时丢的是「引用」（release），显存随引用归零自动归还。
+    这就是为什么订阅队列能丢帧而不泄漏——丢的是句柄，不是数据。
+    之前 SEGV 的根源就是移动构造漏搬了这个计数器，计数悬空。
+  </p>
+</section>
+
+<section>
+  <h2>编译在干什么(你唯一要会的一条命令)</h2>
+  <div class="pre">tools/build_board.sh
+  ├─ cmake -B build-native    <span class="c"># 读 CMakeLists.txt,生成 Makefile(工程说明书)</span>
+  └─ make -C build-native -j8 <span class="c"># 按 Makefile 并行编译,链接出 run_pipeline</span></div>
+  <p>
+    CMakeLists.txt 就是「requirements.txt + build 配置」：
+    声明源文件列表、找 RKNN / MPP / RGA / FFmpeg 这些 C 版依赖库、定编译开关。
+    改了 <code>.cc</code> 就重跑一次脚本（增量编译，只重编改过的文件，几秒）；
+    改了 <code>.h</code> 会多编一点。不改代码就不用编。
+  </p>
+</section>
+
+<section>
+  <h2>跑起来后去哪看效果</h2>
+  <ul>
+    <li>stderr 每秒一行 <code>[monitor]</code>：温度 / NPU 频率 / 各模型 fps 和 p95 耗时。</li>
+    <li><code>--monitor-jsonl logs/stats.jsonl</code>：同样的数据落盘，Python 直接 <code>pandas.read_json(lines=True)</code> 分析。</li>
+    <li><code>--out out/demo.mp4</code>：Sink 把 overlay 画上，管道给 ffmpeg 编码成 mp4。</li>
+    <li>Ctrl-C / 播完：解码线程退出 → 各队列 stop → worker join → main 返回 0。</li>
+  </ul>
+  <div class="note">
+    想用 Python 调试这套系统？完全可行：jsonl 指标用 pandas 画图，
+    输出 mp4 用 OpenCV 抽帧验证 overlay，
+    甚至可以用 pybind11 把 Pipeline 包成 <code>import rknn_pipeline</code>——那是后话。
+  </div>
+</section>
+
+<footer>
+  rknn_pipeline · 2026-11-19 · Orange Pi 5 Plus / RK3588 · 伪代码为教学用途,与真实 C++ 语义等价
+</footer>
+
+</div>
+</body>
+</html>

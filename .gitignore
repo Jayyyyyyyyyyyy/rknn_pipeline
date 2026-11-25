@@ -1,0 +1,21 @@
+# 构建产物
+build/
+build-native/
+*.o
+*.a
+*.so
+
+# 运行产物
+out/
+logs/
+stats.jsonl
+*.mp4
+
+# 模型权重不进库(体积大,另存)
+*.rknn
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+__pycache__/

@@ -1,0 +1,82 @@
+#pragma once
+// Pipeline:组装 source -> dispatcher -> rga -> npu -> post -> aggregator -> sink
+//          + monitor 线程(A55)。
+// 生命周期:start() 后 decode 线程驱动;stop() 反向关。
+#include <atomic>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "../aggregator/aggregator.h"
+#include "../core/queue.h"
+#include "../dispatcher/dispatcher.h"
+#include "../models/models.h"
+#include "../monitor/monitor.h"
+#include "../sink/sink.h"
+#include "../source/mpp_decoder.h"
+#include "../utils/yaml.h"
+#include "scheduler/npu_exec.h"
+#include "scheduler/post_exec.h"
+#include "scheduler/rga_exec.h"
+
+struct PipelineConfig {
+  std::string video;
+  std::string out_mp4;   // 空 = 不写
+  bool out_stdout = false;
+  int max_frames = 0;
+  int warmup_frames = 0;
+  // cpu 绑核
+  int cpu_a55[4] = {0, 1, 2, 3};
+  int cpu_a76[4] = {4, 5, 6, 7};
+  int rga_threads = 2;
+  int npu_workers = 3;
+  int post_threads = 2;
+  int monitor_cpu = 0;  // A55
+  Aggregator::Mode agg_mode = Aggregator::LATEST;
+  int join_window_frames = 3;
+  int monitor_period_ms = 1000;
+  bool monitor_console = true;
+  std::string monitor_jsonl;
+  bool pace = false;  // true = 解码按视频帧率节流:完整跑完,基本不丢帧
+  std::vector<ModelConfig> models;
+};
+
+class Pipeline {
+ public:
+  explicit Pipeline(const PipelineConfig& cfg) : cfg_(cfg), mon_(), disp_(mon_), agg_(mon_) {}
+
+  bool load_yaml(const std::string& path, std::string* err);
+  bool setup(std::string* err);
+  void start();
+  // 同步跑完(或 max_frames)
+  int run();
+  void stop();
+
+  Monitor& monitor() { return mon_; }
+  Aggregator& aggregator() { return agg_; }
+
+ private:
+  bool load_model_sessions(std::string* err);
+  void decode_loop();
+
+  PipelineConfig cfg_;
+  Monitor mon_;
+  FrameDispatcher disp_;
+  Aggregator agg_;
+  Mp4MppDecoder dec_;
+  std::vector<std::shared_ptr<ModelSession>> sessions_;
+  std::vector<Subscriber*> subs_;
+
+  BoundedQueue<sched::NpuJob> q_npu_{16, BoundedQueue<sched::NpuJob>::DROP_OLDEST};
+  BoundedQueue<sched::PostJob> q_post_{16, BoundedQueue<sched::PostJob>::DROP_OLDEST};
+  sched::RgaExecutor rga_{mon_, nullptr};
+  sched::NpuExecutor npu_{mon_, nullptr};
+  sched::PostExecutor post_{mon_, nullptr};
+  Sink sink_;
+  std::thread decode_th_;
+  std::atomic<bool> running_{false};
+  TraceRing* ring_rga_ = nullptr;
+  TraceRing* ring_npu_ = nullptr;
+  TraceRing* ring_post_ = nullptr;
+};

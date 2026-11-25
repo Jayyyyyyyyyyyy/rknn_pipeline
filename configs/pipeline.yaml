@@ -1,0 +1,46 @@
+# Pipeline 配置:检测 + 姿态 + 语义分割(hybrid)
+# 路径相对项目根,板上默认 /home/orangepi/rk3588_m0
+
+video: /home/orangepi/Videos/short_glass_raw.mp4
+# 输出留空则不写视频;写 stdout 用 --out - (暂未支持,用 out 文件)
+out: ""
+max_frames: 0        # 0 = 完整视频
+warmup: 30           # 预留字段,当前未启用
+pace: true           # 解码按视频帧率节流:完整跑完不丢帧(不限速时解码抢跑,几秒读完就退出)
+
+models:
+  - name: det
+    path: /home/orangepi/rk3588_m0/models/yolo26n_obstacle_detection_truncated_i8.rknn
+    kind: det
+    priority: 0
+    trigger: {every_n: 1}
+    queue: {depth: 4, drop: oldest}
+    npu: {policy: reserved, core: 0}
+    conf: 0.25
+
+  - name: pose
+    path: /home/orangepi/rk3588_m0/models/yolo26n-pose-truncated.rknn
+    kind: pose
+    priority: 1
+    trigger: {every_n: 1}
+    queue: {depth: 4, drop: oldest}
+    npu: {policy: elastic}
+    conf: 0.25
+
+  - name: seg
+    path: /home/orangepi/rk3588_m0/models/yolo26n-sem-640-5cls-truncated-hybrid.rknn
+    kind: seg
+    priority: 2
+    trigger: {every_n: 2}
+    queue: {depth: 3, drop: oldest}
+    npu: {policy: elastic}
+
+aggregator:
+  mode: latest          # latest | window
+  join_window_frames: 3
+
+monitor:
+  period_ms: 1000
+  console: true
+  export:
+    jsonl: logs/stats.jsonl

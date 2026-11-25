@@ -1,0 +1,363 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rknn_pipeline 模块精读 —— 写给 Python 程序员的 C++ 逐段讲解</title>
+<style>
+  :root {
+    --bg: #0f1114;
+    --ink: #e8eaed;
+    --muted: #9aa0a8;
+    --hair: rgba(255,255,255,.10);
+    --accent: #d4a017;
+    --mono: "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+    --sans: "PingFang SC", "Noto Sans SC", "Helvetica Neue", sans-serif;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: var(--bg); color: var(--ink); font-family: var(--sans); font-size: 16px; line-height: 1.65; -webkit-font-smoothing: antialiased; }
+  .wrap { max-width: 1000px; margin: 0 auto; padding: 48px 28px 80px; }
+  header { border-bottom: 1px solid var(--hair); padding-bottom: 28px; margin-bottom: 36px; }
+  .kicker { font-family: var(--mono); font-size: 12px; letter-spacing: .08em; color: var(--muted); text-transform: uppercase; }
+  h1 { font-size: 32px; font-weight: 600; letter-spacing: -0.02em; line-height: 1.15; margin: 10px 0 12px; }
+  .lede { color: var(--muted); max-width: 62ch; }
+  section { margin: 46px 0; }
+  h2 { font-size: 13px; font-family: var(--mono); letter-spacing: .08em; color: var(--accent); font-weight: 500; margin-bottom: 16px; text-transform: uppercase; }
+  h2::before { content: "§ "; color: var(--muted); }
+  h3 { font-size: 15px; font-weight: 600; margin: 22px 0 8px; }
+  p { max-width: 70ch; margin-bottom: 14px; }
+  p code, li code, td code { font-family: var(--mono); font-size: 0.88em; background: rgba(255,255,255,.06); padding: 1px 5px; border-radius: 2px; }
+  ul, ol { padding-left: 1.4em; max-width: 70ch; }
+  li { margin-bottom: 6px; }
+  table { border-collapse: collapse; width: 100%; margin: 18px 0 8px; font-size: 14px; }
+  th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--hair); vertical-align: top; }
+  th { font-family: var(--mono); font-size: 11px; letter-spacing: .06em; color: var(--muted); font-weight: 500; text-transform: uppercase; }
+  tr:last-child td { border-bottom: none; }
+  .pre { font-family: var(--mono); font-size: 13px; line-height: 1.6; background: #15181c; border: 1px solid var(--hair); padding: 16px 18px; overflow-x: auto; margin: 16px 0; white-space: pre; }
+  .pre .c { color: var(--muted); }
+  .pre .k { color: var(--accent); }
+  .note { border-left: 2px solid var(--accent); padding: 4px 0 4px 16px; color: var(--muted); margin: 18px 0; max-width: 66ch; }
+  footer { margin-top: 64px; padding-top: 20px; border-top: 1px solid var(--hair); font-family: var(--mono); font-size: 12px; color: var(--muted); letter-spacing: .04em; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <div class="kicker">rknn_pipeline / module walkthrough</div>
+  <h1>模块精读：跟着一帧数据走过整条流水线</h1>
+  <p class="lede">
+    按运行顺序逐模块拆解：入口 → 配置 → 帧类型 → 队列 → 解码 → 扇出 → 模型 → 三个执行器 → 聚合 → 输出 → 监控。
+    每段都贴真实源码、讲 C++ 语法、给 Python 心里翻译。
+    阅读前提：会 Python；不需要任何 C++ 基础。
+  </p>
+</header>
+
+<section>
+  <h2>0 · 语法速查：读代码前先装好这把钥匙</h2>
+  <p>下面这些语法点会在后文反复出现，先混个脸熟，后文遇到再回来看。</p>
+  <table>
+    <tr><th>C++ 写法</th><th>Python 心里翻译</th><th>说明</th></tr>
+    <tr><td><code>#include &lt;vector&gt;</code></td><td><code>import</code></td><td>把头文件原文粘进来；<code>&lt;&gt;</code> 找系统库，<code>""</code> 找本项目</td></tr>
+    <tr><td><code>#pragma once</code></td><td>无</td><td>防止同一头文件被重复包含</td></tr>
+    <tr><td><code>namespace sched { ... }</code></td><td>包名 / <code>sched.xxx</code></td><td>名字空间，防止撞名；<code>sched::NpuJob</code> ≈ <code>sched.NpuJob</code></td></tr>
+    <tr><td><code>std::string s</code></td><td><code>s: str = ""</code></td><td>变量必须先声明类型；<code>std::</code> 是标准库名字空间</td></tr>
+    <tr><td><code>auto x = ...</code></td><td><code>x = ...</code></td><td>让编译器推类型，写起来最像 Python</td></tr>
+    <tr><td><code>const T&amp; x</code></td><td>只读引用传参</td><td>不拷贝、不许改。C++ 传参默认是「拷贝」，<code>&amp;</code> 才是传引用</td></tr>
+    <tr><td><code>T* p</code></td><td>几乎无</td><td>指针 = 可能為空的内存地址；Python 变量本来就是引用，所以你很少需要操心</td></tr>
+    <tr><td><code>nullptr</code></td><td><code>None</code></td><td>空指针</td></tr>
+    <tr><td><code>class A { public: ... };</code></td><td><code>class A:</code></td><td>默认私有，<code>public:</code> 之后才对外可见（Python 靠下划线约定）</td></tr>
+    <tr><td><code>~A() { ... }</code></td><td><code>__del__</code>（但确定性强得多）</td><td>析构函数：出作用域那一刻必调，这就是 RAII</td></tr>
+    <tr><td><code>template&lt;typename T&gt;</code></td><td><code>Generic[T]</code></td><td>编译期为每个 T 生成一份真代码，不是运行时检查</td></tr>
+    <tr><td><code>[this, x](int a) { ... }</code></td><td><code>lambda a: ...</code></td><td>匿名函数；<code>[]</code> 里写「要捕获哪些外部变量」</td></tr>
+    <tr><td><code>std::move(v)</code></td><td>无直接对应</td><td>宣布「我不要了，资源归你」——把内部指针偷给对方而不是拷贝</td></tr>
+    <tr><td><code>std::atomic&lt;int&gt;</code></td><td><code>threading.Lock</code> 保护的 int</td><td>硬件级原子操作，加减读改不用加锁</td></tr>
+    <tr><td><code>LOGI("x=%d", x)</code></td><td><code>print(f"x={x}")</code></td><td>宏 + printf 风格格式化，输出到 stderr</td></tr>
+  </table>
+  <div class="note">传参的三种方式是 C++ 与 Python 差异最大的一处：f(T x) 拷贝一份；f(T&amp; x) 传引用可改原值；f(T&amp;&amp; x) 只接受「将要被丢弃」的临时值（移动语义）。后文 Frame 会把三者用全。</div>
+</section>
+
+<section>
+  <h2>1 · main()：入口与命令行 — apps/run_pipeline.cc</h2>
+  <div class="pre">int main(int argc, char** argv) {
+  PipelineConfig cfg;
+  std::string yaml;
+  <span class="k">struct</span> CliModel { std::string name, path; int every_n = -1, priority = -1; };
+  std::vector&lt;CliModel&gt; cli_models;
+
+  <span class="k">for</span> (int i = 1; i &lt; argc; ++i) {
+    std::string k = argv[i];
+    <span class="k">auto</span> val = [&amp;](std::string&amp; d) { <span class="k">if</span> (i + 1 &gt;= argc) <span class="k">return</span> false; d = argv[++i]; <span class="k">return</span> true; };
+    <span class="c">// ... --config / --video / --model det=path ...</span>
+  }
+}</div>
+  <ul>
+    <li><code>int main(int argc, char** argv)</code> — 程序入口。<code>char** argv</code> 是「字符串指针组成的数组」，即命令行参数列表；Python 里就是 <code>sys.argv</code>，只是 C++ 要自己拆。</li>
+    <li><code>struct CliModel { ...; int every_n = -1; }</code> — 结构体成员可以直接给默认值，等价于 dataclass 字段默认值。注意 struct 里的 <code>name, path</code> 共用一个 <code>std::string</code> 声明，逗号隔开的两个变量。</li>
+    <li><code>auto val = [&amp;](std::string&amp; d) {...}</code> — lambda。<code>[&amp;]</code> 表示「按引用捕获外面所有局部变量」，所以 lambda 里能改 <code>i</code>。Python 的 lambda 只能引用不能改外层变量，C++ 让你自己选：[=] 拷贝捕获、[&amp;] 引用捕获、[this] 捕获对象指针。</li>
+    <li><code>return usage(), 1;</code> — 冷知识：逗号表达式，先调 usage() 再返回 1。等价于两行。第一次见会懵，见多了是 C 风格缩写。</li>
+    <li><code>t.find('=') != std::string::npos</code> — <code>find</code> 返回位置，找不到返回特殊值 npos；<code>substr(a, b)</code> 切片。合起来就是 <code>"det=path".split("=")</code> 的手写版。</li>
+    <li><code>for (auto&amp; c : p) c = tolower(c);</code> — range-for 加引用，原地改每个字符；Python 的 <code>p = p.lower()</code>。</li>
+  </ul>
+</section>
+
+<section>
+  <h2>2 · 类型底座 — src/core/types.h</h2>
+  <div class="pre"><span class="k">enum class</span> ModelKind { Detection, Pose, Segmentation, SmallObject };
+
+<span class="k">inline</span> int64_t now_ns() {
+  <span class="k">using namespace</span> std::chrono;
+  <span class="k">return</span> duration_cast&lt;nanoseconds&gt;(steady_clock::now().time_since_epoch()).count();
+}</div>
+  <ul>
+    <li><code>enum class</code> — 强类型枚举，Python 对应 <code>class ModelKind(Enum)</code>。好处：不能拿 <code>ModelKind</code> 和 int 随便比较，混用直接编译报错。</li>
+    <li><code>inline</code> — 头文件里定义函数时加它，允许多个 .cc 同时包含这份定义而不报「重复定义」。</li>
+    <li><code>int64_t / uint8_t / uint32_t</code> — 固定位宽整数，<code>np.int64 / np.uint8</code> 同款。像素数据永远用这些，不用裸 int。</li>
+  </ul>
+  <h3>Frame：全系统最精巧的类</h3>
+  <div class="pre"><span class="k">class</span> Frame {
+ <span class="k">public</span>:
+  Frame() = <span class="k">default</span>;                      <span class="c">// ① 默认构造:空帧</span>
+  ~Frame() { release(); }                  <span class="c">// ② 析构:出作用域自动还引用</span>
+  Frame(<span class="k">const</span> Frame&amp; o)                   <span class="c">// ③ 拷贝构造:a = b 那一下</span>
+      : df_(o.df_), owner_(o.owner_), refs_(o.refs_) { add_ref(); }
+  Frame(Frame&amp;&amp; o) <span class="k">noexcept</span>               <span class="c">// ④ 移动构造:std::move 那一下</span>
+      : df_(o.df_), owner_(o.owner_), refs_(std::move(o.refs_)) {
+    o.df_ = DecodedFrame(); o.owner_ = <span class="k">nullptr</span>;   <span class="c">// 掏空对方</span>
+  }
+  <span class="k">void</span> release() {
+    <span class="k">if</span> (!owner_) <span class="k">return</span>;
+    <span class="k">if</span> (refs_-&gt;fetch_sub(1) == 1) owner_-&gt;release(...);  <span class="c">// 归零才真还 MPP</span>
+  }
+ <span class="k">private</span>:
+  DecodedFrame df_;                        <span class="c">// NV12 dma-buf 的 fd/宽高/指针</span>
+  Mp4MppDecoder* owner_ = <span class="k">nullptr</span>;         <span class="c">// 谁发的这帧(负责真正释放)</span>
+  std::shared_ptr&lt;std::atomic&lt;int&gt;&gt; refs_; <span class="c">// 所有持有人共享的计数器</span>
+};</div>
+  <p>Python 里 <code>a = b</code> 只是多一个名字指向同一对象，引用计数解释器替你管。C++ 里 <code>Frame a = b;</code> 会真的触发「拷贝构造」这个你写的函数——所以这里我们必须自己写清三件事：拷贝时计数 +1（③）、移动时偷资源不留副本（④）、析构时 -1 归零归还（②）。曾经移动构造忘了搬 <code>refs_</code>，队列里 release 就解引用空指针 SEGV——这就是那三天崩溃的根源。</p>
+  <ul>
+    <li><code>shared_ptr&lt;atomic&lt;int&gt;&gt;</code> 拆开读：atomic&lt;int&gt; 是「线程安全加减的 int」，shared_ptr 是「大家共享它、最后一个用的负责删」。Python 类比：引用计数本身就是这种结构，只是你从没亲手写过。</li>
+    <li><code>refs_-&gt;fetch_sub(1)</code> 原子减一并返回「减之前的值」，等于 1 说明我是最后一个，由我还帧。</li>
+    <li><code>noexcept</code> — 承诺不抛异常，移动构造标配。</li>
+  </ul>
+</section>
+
+<section>
+  <h2>3 · BoundedQueue&lt;T&gt;：有界阻塞队列 — src/core/queue.h</h2>
+  <div class="pre"><span class="k">template</span> &lt;<span class="k">typename</span> T&gt;
+<span class="k">class</span> BoundedQueue {
+ <span class="k">public</span>:
+  <span class="k">enum</span> DropPolicy { DROP_NEW, DROP_OLDEST };
+  <span class="k">explicit</span> BoundedQueue(size_t cap, DropPolicy pol = DROP_OLDEST)
+      : cap_(cap ? cap : 1), pol_(pol) {}
+
+  <span class="k">bool</span> push(T&amp;&amp; v) {
+    std::lock_guard&lt;std::mutex&gt; lk(mu_);          <span class="c">// ≈ with self.mu:</span>
+    <span class="k">if</span> (q_.size() &gt;= cap_) {
+      <span class="k">if</span> (pol_ == DROP_NEW) <span class="k">return</span> false;
+      q_.pop_front();                              <span class="c">// 挤掉最老的</span>
+    }
+    q_.push_back(std::move(v));
+    cv_.notify_one();                              <span class="c">// 叫醒一个睡着的 pop</span>
+    <span class="k">return</span> true;
+  }
+  <span class="k">bool</span> pop(T&amp; out) {
+    std::unique_lock&lt;std::mutex&gt; lk(mu_);
+    cv_.wait(lk, [&amp;] { <span class="k">return</span> !q_.empty() || stopped_; });
+    <span class="k">if</span> (q_.empty()) <span class="k">return</span> false;                  <span class="c">// stop() 之后自然退出</span>
+    out = std::move(q_.front()); q_.pop_front();
+    <span class="k">return</span> true;
+  }
+ <span class="k">private</span>:
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::deque&lt;T&gt; q_;
+};</div>
+  <ul>
+    <li><code>template &lt;typename T&gt;</code> — 泛型。<code>BoundedQueue&lt;Frame&gt;</code> 和 <code>BoundedQueue&lt;NpuJob&gt;</code> 是编译器生成的两份真代码，类型错了编译不过，不等你运行时炸。</li>
+    <li><code>std::lock_guard</code> — 构造时加锁、析构时解锁，就是 <code>with lock:</code>。比手动 lock/unlock 安全，因为提前 return 忘解锁这种事不可能发生。</li>
+    <li><code>cv_.wait(lk, pred)</code> — 条件变量：没数据就睡，push 时 <code>notify_one</code> 叫醒。等价于 <code>queue.Queue.get()</code> 的内部机制，这里你看到了它的实现原理。第二个参数是「防止假醒」的谓词。</li>
+    <li><code>pop(T&amp; out)</code> — 输出参数风格：把结果写到调用者的变量里。返回 false 表示队列关了。Python 风格会返回 None 或抛异常，C++ 两种都常见。</li>
+    <li>为什么队满是丢不是等？生产者是解码线程，停一帧就全线停一帧。丢帧是策略，阻塞是事故。</li>
+  </ul>
+</section>
+
+<section>
+  <h2>4 · Mp4MppDecoder：硬件解码 — src/source/</h2>
+  <p>
+    MPP 是 RK3588 的视频硬解单元，接口是 C 风格：open 一个解码器，喂 H.264 裸流，
+    吐出的不是 <code>np.ndarray</code>，而是<strong>显存里的 NV12 buffer</strong>——
+    你只拿到一个文件描述符（fd）和宽高。好处是零拷贝：RGA（2D 硬件）和 NPU 都能直接拿 fd 读它，
+    一个像素都不经过 CPU。
+  </p>
+  <div class="pre"><span class="k">bool</span> next(DecodedFrame&amp; df);    <span class="c">// 阻塞取下一帧,拿到了填 df</span>
+<span class="k">void</span> release(DecodedFrame&amp; df); <span class="c">// 引用计数归零时由 Frame 调,还 buffer 给池</span>
+<span class="k">static</span> <span class="k">void</span> cpu_begin(<span class="k">const</span> DecodedFrame&amp; f); <span class="c">// CPU 要读显存前:同步 cache</span>
+<span class="k">static</span> <span class="k">void</span> cpu_end(<span class="k">const</span> DecodedFrame&amp; f);   <span class="c">// CPU 读完后:结束同步</span></div>
+  <p>
+    <code>cpu_begin/cpu_end</code> 是 DMA 内存的礼仪：设备改写的内存 CPU 缓存里可能是旧数据，
+    读写前后要同步。只有 Sink 画图这条 CPU 路径需要，RGA/NPU 走硬件通道不用。
+    <code>static</code> 成员函数属于类不属于对象，Python 里就是 <code>@staticmethod</code>。
+  </p>
+</section>
+
+<section>
+  <h2>5 · FrameDispatcher：发布-订阅 — src/dispatcher/dispatcher.h</h2>
+  <div class="pre"><span class="k">void</span> dispatch(Frame f) {                       <span class="c">// 注意:按值传参 = 拷贝 +1</span>
+  std::vector&lt;std::shared_ptr&lt;Subscriber&gt;&gt; snapshot;
+  { std::lock_guard&lt;std::mutex&gt; lk(mu_); snapshot = subs_; }  <span class="c">// 锁内只做快照</span>
+  <span class="k">if</span> (snapshot.empty()) { f.release(); <span class="k">return</span>; }
+
+  <span class="k">for</span> (<span class="k">auto</span>&amp; s : snapshot) {
+    <span class="k">const</span> uint64_t n = s-&gt;seq_counter.fetch_add(1);  <span class="c">// 每个订阅者独立计数</span>
+    <span class="k">if</span> (s-&gt;pol.every_n &gt; 1 &amp;&amp; (n % s-&gt;pol.every_n) != 0) {
+      mon_.bump_counter(s-&gt;model_id, 2);              <span class="c">// drop_skip</span>
+      <span class="k">continue</span>;
+    }
+    Frame copy = f;                                   <span class="c">// 拷贝构造 +1</span>
+    <span class="k">if</span> (!s-&gt;q-&gt;push(std::move(copy))) {               <span class="c">// 移动进队列</span>
+      mon_.bump_counter(s-&gt;model_id, 1);              <span class="c">// drop_q</span>
+      copy.release();
+    }
+  }
+  f.release();                                        <span class="c">// 还掉解码线程那份</span>
+}</div>
+  <ul>
+    <li>先在锁内「拍快照」再干活：订阅者列表运行中不变，但快照模式保证锁的持有时间最短。多线程代码的基本功：锁只保护「读共享状态」，不保护「干活」。</li>
+    <li><code>fetch_add(1)</code> 返回旧值 n——一条指令完成「读旧值并 +1」，原子性由硬件保证。seg 的 every_n=2 就是靠这个 n 判奇偶。</li>
+    <li><code>Frame copy = f;</code> 触发上文 Frame 的拷贝构造（+1）；<code>std::move(copy)</code> 把队列元素移动进去（不拷贝 3MB，只偷指针）。一条 push 语句把 C++ 对象生命周期的三种姿势全用上了。</li>
+    <li>参数 <code>Frame f</code> 是按值传入——调用方 <code>dispatch(f)</code> 时已经 +1 过一次，所以函数末尾 release 掉的就是「解码线程那份」。为什么每帧只会丢一份？因为构造、移动、release 全部配平，这是引用计数设计的纪律。</li>
+  </ul>
+</section>
+
+<section>
+  <h2>6 · ModelSession 与 RknnDetector — src/models/ + src/infer/</h2>
+  <div class="pre"><span class="k">class</span> RknnDetector {
+ <span class="k">public</span>:
+  RknnDetector() = <span class="k">default</span>;
+  ~RknnDetector();                                  <span class="c">// 析构里 rknn_destroy</span>
+  RknnDetector(<span class="k">const</span> RknnDetector&amp;) = <span class="k">delete</span>;      <span class="c">// 禁止拷贝</span>
+  RknnDetector&amp; <span class="k">operator</span>=(<span class="k">const</span> RknnDetector&amp;) = <span class="k">delete</span>;
+  <span class="k">bool</span> init(<span class="k">const</span> std::string&amp; path, int core_mask, std::string* err);
+  <span class="k">bool</span> run();
+  <span class="c">// 模型输入输出的元数据和 buffer 都直接是公有成员(Python 风格的简单)</span>
+  int in_w = 0, in_h = 0, in_c = 3;
+  int in_fd = -1;          <span class="c">// NPU 输入 buffer 的 dma-buf fd,RGA 直接写这里</span>
+  std::vector&lt;QTensor&gt; outs;
+};</div>
+  <ul>
+    <li><code>= delete</code> — 显式禁止拷贝。NPU 上下文是硬件资源，拷贝没有意义；删掉拷贝构造，谁误写拷贝代码直接编译报错。Python 无此机制，相当于把 <code>__copy__</code> 定义成抛异常。</li>
+    <li><code>std::string* err</code> — 输出参数指针，可能为空；函数内部 <code>if (err) *err = ...</code>。Python 会直接抛异常，C 的世界用「错误码 + 错误槽」。</li>
+    <li>零拷贝 IO 的关键在 <code>init</code>：用 <code>rknn_create_mem2</code> 分配一块 NPU 可直读的 dma-buf 当输入（<code>in_fd</code>），再用 <code>rknn_set_io_mem</code> 把输入输出都绑定成这块内存。于是 RGA 写 fd → NPU 读同块内存 → 输出留原处，全程 memcpy 为零。</li>
+  </ul>
+  <h3>ModelSession.run_and_snapshot()</h3>
+  <div class="pre"><span class="k">bool</span> run_and_snapshot() {
+  std::lock_guard&lt;std::mutex&gt; lk(run_mu);   <span class="c">// 同一模型串行的锁</span>
+  <span class="k">if</span> (!det-&gt;run()) <span class="k">return</span> false;           <span class="c">// rknn_run,硬件推理</span>
+  snapshot_locked();                        <span class="c">// 还在锁内!把输出 memcpy 到 snap_</span>
+  <span class="k">return</span> true;
+}</div>
+  <p>为什么要抄一份输出？NPU 的输出 buffer 是固定的同一块内存，下一帧推理会直接覆盖它。后处理线程可能慢一拍才来读——不抄走就读到下一帧的结果。这行 memcpy 是用空间换正确性的经典取舍。</p>
+</section>
+
+<section>
+  <h2>7 · 三个执行器 — src/scheduler/</h2>
+  <h3>RGA 执行器（每订阅者一线程）</h3>
+  <div class="pre">npu_.start(...) <span class="c">// 之前:</span>
+<span class="k">for</span> (<span class="k">auto</span>* sub : subs)
+  workers_.emplace_back([<span class="k">this</span>, sub] { loop(*sub); });  <span class="c">// lambda 起线程</span></div>
+  <p><code>std::thread t(lambda)</code> 创建即启动；<code>emplace_back</code> 在 vector 尾部原地构造一个 thread 对象。<code>[this, sub]</code> 捕获对象指针和订阅者指针。每个线程跑 <code>loop</code>：pop 帧 → RGA 缩放写 NPU 输入 fd → 组装 NpuJob 推进全局队列。job 里 Frame 按值携带，所有权随结构体流转。</p>
+  <h3>NPU 执行器（3 worker 抢单）</h3>
+  <div class="pre"><span class="k">while</span> (running_.load()) {          <span class="c">// atomic bool,不用锁的开关</span>
+  NpuJob j;
+  <span class="k">if</span> (!in_-&gt;pop(j)) <span class="k">break</span>;          <span class="c">// 队列 stop 后返回 false → 线程退出</span>
+  ModelSession* s = (ModelSession*)j.session;
+  <span class="k">bool</span> ok = s-&gt;run_and_snapshot();
+  j.frame.release();                 <span class="c">// 后处理不需要原图,此刻还显存</span>
+  out_-&gt;push(std::move(p));
+}</div>
+  <div class="note">诚实勘误：文件顶部定义了带优先级+老化的比较器 NpuPrioCtx（priority 每 20ms 老化升级），但当前 worker 实际是从普通 FIFO 队列 pop 的——优先级调度属于「设计好了还没接线」。同理 reserved/elastic 只在 init 时设置了 core_mask，worker 并不按核挑任务。优先级字段现在只是随 job 流转的元数据。</div>
+  <p><code>(ModelSession*)j.session</code> 是 C 风格强制类型转换：<code>void*</code> 万能指针转回真身。工程上更推荐 C++ 的 <code>static_cast&lt;ModelSession*&gt;</code>，至少能查错。为什么存 void*？为了头文件之间不互相包含——用「前置声明 + 指针」降低耦合，这是大型 C++ 工程的常见解耦手法。</p>
+  <h3>Post 执行器</h3>
+  <p>同一模板：pop PostJob → 读 <code>s.snap()</code> 快照 → det/pose 走 Yolo26Post（解码 + NMS），seg 走 SegPost（NEON argmax）→ 产出 <code>Result</code> 推给聚合器。post 是纯 CPU 代码，正是 M0 单测覆盖过的那套逻辑。</p>
+</section>
+
+<section>
+  <h2>8 · Aggregator：结果汇聚 — src/aggregator/aggregator.h</h2>
+  <div class="pre"><span class="k">void</span> push(Result&amp;&amp; r) {              <span class="c">// 右值引用:调用方宣告不要了</span>
+  std::lock_guard&lt;std::mutex&gt; lk(mu_);
+  <span class="k">if</span> (mode_ == LATEST) { latest_[r.model_name] = std::move(r); ... }
+}
+<span class="k">bool</span> latest_if_newer(std::map&lt;std::string, uint64_t&gt;&amp; last_ver, JoinedFrame&amp; out) {
+  <span class="c">// 任一模型的 frame_seq 变了 → changed = true,拷出新结果</span>
+  <span class="c">// 没变的模型沿用 out 里已有的旧 overlay → 省一次 mask 拷贝</span>
+}</div>
+  <ul>
+    <li><code>Result&amp;&amp; r</code> — 右值引用：只接「临时值/被放弃的值」，配合 <code>std::move</code> 实现转移而非拷贝。seg 的 mask 有几百 KB，这里省的是真金白银。</li>
+    <li><code>latest_</code> 就是 <code>dict[str, Result]</code>；<code>std::map</code> 有序、<code>unordered_map</code> 是真哈希，此处无所谓。</li>
+    <li><code>last_ver</code> 由调用方（解码循环）持有，记录「上次画到了谁的哪帧」——经典的调用方记账模式。</li>
+  </ul>
+</section>
+
+<section>
+  <h2>9 · Sink：画 overlay 与写视频 — src/sink/sink.h</h2>
+  <div class="pre"><span class="k">bool</span> open_mp4(<span class="k">const</span> std::string&amp; path, int w, int h, <span class="k">double</span> fps) {
+  std::string cmd = <span class="s">"ffmpeg -y -f rawvideo -pixel_format nv12 -video_size "</span> +
+                    std::to_string(w) + <span class="s">"x"</span> + std::to_string(h) + ... + <span class="s">"'"</span> + path + <span class="s">"'"</span>;
+  pipe_ = popen(cmd.c_str(), <span class="s">"w"</span>);   <span class="c">// ≈ subprocess.Popen(cmd, stdin=PIPE, text=False)</span>
+  <span class="k">return</span> pipe_ != <span class="k">nullptr</span>;
+}
+<span class="k">void</span> close() {
+  <span class="k">if</span> (pipe_ &amp;&amp; pipe_ != stdout) pclose(pipe_);  <span class="c">// 等编码器写完 mp4 的 moov 元数据</span>
+}</div>
+  <ul>
+    <li><code>popen/pclose</code> — C 标准管的子进程：起一个 ffmpeg，stdin 接成文件句柄，<code>fwrite</code> 裸 NV12 帧进去。Python 一句 <code>subprocess.Popen(cmd, stdin=PIPE)</code> 完全同义。</li>
+    <li><code>std::to_string(w) + "x" + ...</code> — 字符串拼接，<code>f"{w}x{h}"</code> 的手写版。</li>
+    <li>上次 demo 视频「moov atom not found」就是因为 timeout 把进程杀了，pclose 没跑——mp4 的索引（moov）是 ffmpeg 在收尾时写的。修法就是确保 close() 被调用。</li>
+    <li>画图流程：cpu_begin 同步 → pack_nv12 把带 stride 的显存帧拷成紧凑排列 → 在拷贝上画框/mask → fwrite。改的是副本，绝不碰 MPP 参考帧。</li>
+  </ul>
+</section>
+
+<section>
+  <h2>10 · Monitor：监控与打点 — src/monitor/</h2>
+  <ul>
+    <li><code>TraceRecord</code> — 一帧经过一条链的耗时打点：t_capture / t_pre / t_infer / t_post / t_result。热路径上只写普通字段，不做堆分配。</li>
+    <li><code>TraceRing</code> — 单生产者单消费者（SPSC）环形缓冲：worker 只管往里写，Monitor 线程一秒来抽干一次。无锁的原因是「一写一读」可以只用原子下标。</li>
+    <li>Monitor 线程每秒：抽 ring → 每模型算 fps / p95（排序取第 95 百分位）/ 丢帧计数 → 读 /proc 温度频率 → 打表 + 追加 jsonl。</li>
+    <li>jsonl 每行一个 JSON 对象——你用 <code>pandas.read_json(..., lines=True)</code> 就能接着分析，这是 C++ 程序给 Python 留的门。</li>
+  </ul>
+</section>
+
+<section>
+  <h2>11 · 启停时序：为什么 stop 有讲究</h2>
+  <div class="pre">decode 结束
+  → disp_.stop_all()        <span class="c"># 先关订阅队列:RGA 的 pop 返回 false,自然退出</span>
+  → 等 npu_q/post_q 排空     <span class="c"># 最多 5s:别丢最后几帧的结果</span>
+  → rga_.stop() / npu_.stop() / post_.stop()   <span class="c"># 各自 join 自己的线程</span>
+  → sink_.close()            <span class="c"># pclose,让 ffmpeg 写完 moov</span>
+  → mon_.stop()</div>
+  <p>顺序错了会死锁或丢数据：先停 NPU 再关订阅队列，RGA 还在往已停的队列 push；不排空就直接停，最后几帧的推理结果被扔掉。多线程程序的优雅退出和启动一样是设计出来的。</p>
+</section>
+
+<section>
+  <h2>12 · 一帧的完整旅程（把所有模块串起来）</h2>
+  <ol>
+    <li>解码线程 <code>dec_.next(df)</code> — MPP 硬解出 NV12 显存帧（模块 4）</li>
+    <li><code>Frame::share</code> — 包成引用计数句柄，ref=1（模块 2）</li>
+    <li><code>disp_.dispatch(f)</code> — 三个订阅者各 +1；every_n 判定；进各自队列（模块 5/3）</li>
+    <li>RGA 线程 pop — letterbox 写该模型的 NPU 输入 fd，job 进全局 NPU 队列（模块 7）</li>
+    <li>NPU worker pop — 锁内 <code>rknn_run</code> + 抄输出快照；帧引用此刻归还（模块 6/7）</li>
+    <li>Post 线程 pop — 读快照做 NMS / argmax，<code>Result</code> 进聚合器（模块 7/8）</li>
+    <li>解码线程顺手 <code>latest_if_newer</code> — 有新结果就画 overlay 写 ffmpeg（模块 8/9）</li>
+    <li>Monitor 每秒从 ring 收割各段耗时，打表落盘（模块 10）</li>
+  </ol>
+  <p>建议的源码阅读顺序就是本笔记的章节顺序：types.h → queue.h → dispatcher.h → models.h → 三个 scheduler → aggregator → sink → monitor。每份文件都不超过 300 行，配套 Python 翻译读，一周可以读通。</p>
+</section>
+
+<footer>
+  rknn_pipeline · 2026-11-19 · 所有代码片段均为真实源码节选 · 配套 how-it-runs.html(运行机制) 与 subscription-mode.html(订阅架构)
+</footer>
+
+</div>
+</body>
+</html>
