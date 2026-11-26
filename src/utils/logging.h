@@ -4,4 +4,5 @@
 
 #ifndef LOGI
 #define LOGI(...) std::fprintf(stderr, __VA_ARGS__)
+#define LOGE(...) std::fprintf(stderr, __VA_ARGS__)
 #endif

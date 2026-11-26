@@ -4,7 +4,7 @@
 video: /home/orangepi/Videos/short_glass_raw.mp4
 # 输出留空则不写视频;写 stdout 用 --out - (暂未支持,用 out 文件)
 out: ""
-max_frames: 0        # 0 = 完整视频
+max_frames: 0        # 0 = 完整视频(CLI --max-frames 优先)
 warmup: 30           # 预留字段,当前未启用
 pace: true           # 解码按视频帧率节流:完整跑完不丢帧(不限速时解码抢跑,几秒读完就退出)
 

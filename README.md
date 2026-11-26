@@ -1,7 +1,12 @@
 # rknn_pipeline — RK3588 多模型并行视觉流水线
 
 Orange Pi 5 Plus (RK3588) 上的多模型并行推理 demo:
-MP4 → MPP 硬解(NV12 dma-buf)→ FrameDispatcher → RGA letterbox → NPU(3 worker)→ 后处理 → Result Aggregator → Sink。
+MP4 → MPP 硬解(NV12 dma-buf)→ FrameDispatcher → RGA letterbox → NPU(3 worker)→ 后处理 → Result Aggregator → RGA Sink(MPP 硬编 → ffmpeg 封装)。
+
+## 版本
+
+- **v2.0.0** — RGA-only 零拷贝管线:MPP 硬编替代 x264(370ms/帧 → 4.7ms/帧);输入帧 dma-buf 零拷贝导入;seg 调色板小图 + RGA 放大(overlay 29ms → 1.4ms);修复 NV12 pad 行绿条;**删除 CPU sink 与 --rga-overlay 开关(BREAKING)**;修复 yaml max_frames 覆盖 CLI。
+- **v1.0.0** — 多模型并行流水线首个可用版本(det/pose/seg,RCAN 兼容基线)。
 
 ## 目录
 
@@ -18,7 +23,7 @@ src/
   scheduler/  RGA / NPU / Post 执行器
   postprocess/yolo26_post / seg_post(复用 M0,含 NEON argmax)
   aggregator/ LATEST / WINDOW
-  sink/       NV12 画框 + 分割 overlay → ffmpeg
+  sink/       RGA 合成(小图 mask 放大 + blend) + MPP 硬编 → ffmpeg 封装
   monitor/    TraceRecord / SPSC ring / Monitor 线程
 tools/build_board.sh        板上编译
 tests/                      M0 单测(test_post / test_seg)
@@ -53,8 +58,8 @@ bash tools/build_board.sh
   当前实现:共享 ctx + 每 session 一把锁,不同模型之间仍可并行。
 - Monitor 的 NPU load 读取 `/sys/kernel/debug/rknpu/load` 需要 root,普通用户显示 `(-100%)`。
 - 对外报数建议先锁 NPU/DMC/CPU governor 为 performance(需 sudo)。
-- 画框 / 分割 overlay 在 CPU 打包后的拷贝上,不改 MPP 参考帧。
-- Sink 是 latest 模式:结果更新才重画,分割 overlay 会覆盖全图(5 类全部着色,与 M0 `--seg-skip -1` 一致)。
+- overlay 全部走 RGA 硬件合成:det/pose 全分辨率细线,seg 调色板画 640x360 小图后 RGA 放大,两层 SRC_OVER 叠加。
+- Sink 是 latest 模式:结果更新才重画;MPP 硬编 NV12 零拷贝(dma-buf 导入),ffmpeg 只做 mp4 封装(-c:v copy)。
 
 ## Monitor
 

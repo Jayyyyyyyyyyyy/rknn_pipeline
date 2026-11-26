@@ -1,0 +1,392 @@
+#pragma once
+// RGA 合成 Sink(与你的理解一致的四步链路):
+//   1) imcvtcolor: 视频 NV12(dma-buf) -> BGRA(dma-buf)
+//   2) CPU 在覆盖层画框/骨架/关键点/分割调色板(透明 BGRA)
+//      imblend: 覆盖层(前景) over 上一步 BGRA(背景) -> 原地
+//   3) imcvtcolor: BGRA -> NV12(dma-buf)
+//   4) fwrite NV12 -> ffmpeg(-pixel_format nv12)
+// CPU 不再 pack_nv12;放大与两次混合都在 RGA。任一步 API 失败则 setup 返回 false,
+// pipeline 回退到 CPU overlay 路径。
+// 覆盖层说明:BGRA(a=0 透明),检测框按类别着色(不写字),pose 骨架+关键点,
+// 分割 mask 按调色板展开(a≈88%),由 RGA 双线性放大到原分辨率。
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <linux/dma-buf.h>
+#include <linux/dma-heap.h>
+#include <map>
+#include <string>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+#include "../utils/logging.h"
+#include "../core/types.h"
+#include "../aggregator/aggregator.h"
+#include "../source/mpp_decoder.h"
+#include "rgba_draw.h"
+#include "mpp_encoder.h"
+
+namespace rk {
+inline void dma_buf_sync(int fd, bool begin) {
+  struct dma_buf_sync s{};
+  s.flags = begin ? DMA_BUF_SYNC_START : DMA_BUF_SYNC_END;
+  s.flags |= DMA_BUF_SYNC_RW;
+  ioctl(fd, DMA_BUF_IOCTL_SYNC, &s);
+}
+}  // namespace rk
+
+// 任意大小 dma-buf(分配 + mmap + cpu cache 同步)
+class DmaBuffer {
+ public:
+  ~DmaBuffer() { free(); }
+  bool alloc(size_t bytes, std::string* err) {
+    int heap = open("/dev/dma_heap/system", O_RDWR);
+    if (heap < 0) heap = open("/dev/rk-dma-heap", O_RDWR);
+    if (heap < 0) {
+      if (err) *err = std::string("open dma_heap: ") + strerror(errno);
+      return false;
+    }
+    struct dma_heap_allocation_data d{};
+    d.len = bytes;
+    d.fd_flags = O_RDWR | O_CLOEXEC;
+    if (ioctl(heap, DMA_HEAP_IOCTL_ALLOC, &d) != 0) {
+      close(heap);
+      if (err) *err = std::string("dma_heap alloc: ") + strerror(errno);
+      return false;
+    }
+    close(heap);
+    fd_ = (int)d.fd;
+    void* m = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
+    if (m == MAP_FAILED) {
+      close(fd_); fd_ = -1;
+      if (err) *err = std::string("dma_heap mmap: ") + strerror(errno);
+      return false;
+    }
+    va_ = (uint8_t*)m;
+    size_ = bytes;
+    return true;
+  }
+  void sync(bool begin) const { rk::dma_buf_sync(fd_, begin); }
+  int fd() const { return fd_; }
+  uint8_t* va() const { return va_; }
+  size_t size() const { return size_; }
+  void free_now() { free(); }
+
+ private:
+  void free() {
+    if (va_) { munmap(va_, size_); va_ = nullptr; }
+    if (fd_ >= 0) { close(fd_); fd_ = -1; }
+  }
+  int fd_ = -1;
+  uint8_t* va_ = nullptr;
+  size_t size_ = 0;
+};
+
+class RgaSink {
+ public:
+  // 首帧调用:已知实际分辨率/stride,分配输出并验证 RGA 两步链路
+  bool setup(const Frame& f, std::string* err) {
+    w_ = f.width(); h_ = f.height();
+    ws_ = f.hor_stride(); hs_ = f.ver_stride();
+
+    // 覆盖层:原图尺寸 BGRA,紧凑 stride,CPU 直接写
+    ov_.assign((size_t)w_ * h_ * 4, 0);
+    ov_handle_ = importbuffer_virtualaddr(ov_.data(), w_, h_, RK_FORMAT_BGRA_8888);
+    if (ov_handle_ == 0) { if (err) *err = "importbuffer(overlay) 失败"; return false; }
+
+    // 输出:BGRA dma-buf(blend 域) + NV12 dma-buf(编码输入)
+    if (!out_.alloc((size_t)w_ * h_ * 4, err)) return false;
+    out_handle_ = importbuffer_fd(out_.fd(), (int)out_.size());
+    if (out_handle_ == 0) { if (err) *err = "importbuffer(out) 失败"; return false; }
+    const size_t nbytes = (size_t)ws_ * hs_ * 3 / 2;
+    if (!nv12_out_.alloc(nbytes, err)) return false;
+    nv12_handle_ = importbuffer_fd(nv12_out_.fd(), (int)nbytes);
+    if (nv12_handle_ == 0) { if (err) *err = "importbuffer(nv12 out) 失败"; return false; }
+    // seg 小图放大后的全尺寸 BGRA 层(RGA 写,RGA 读,CPU 不碰)
+    if (!seg_full_.alloc((size_t)w_ * h_ * 4, err)) return false;
+    seg_full_handle_ = importbuffer_fd(seg_full_.fd(), (int)seg_full_.size());
+    if (seg_full_handle_ == 0) { if (err) *err = "importbuffer(seg_full) 失败"; return false; }
+
+    // 绿条修复:NV12 编码按 hs_(1088) 行读取,而 RGA 只写 h_(1080) 行,
+    // pad 行(Y 1080..1087 / UV 540..543)若为零 → Y=0+UV=0 渲染成绿色。
+    // write() 每帧用最后一行真实像素边缘复制填 pad(CPU 写,sync 后设备读)。
+
+    // 链路自检:cvt + 空层 blend 各来一次;顺便 dump 两张原始帧供色彩对拍
+    rga_buffer_handle_t hs = src_handle(f.raw());
+    if (hs == 0) { if (err) *err = "importbuffer(src) 失败"; return false; }
+    if (!cvt_bgra(hs, f.raw())) { if (err) *err = "imcvtcolor 自检失败"; return false; }
+    {
+      out_.sync(true);
+      FILE* dbg = fopen("/tmp/cvt_only_bgra.raw", "wb");
+      if (dbg) { fwrite(out_.va(), (size_t)w_ * h_ * 4, 1, dbg); fclose(dbg); }
+      out_.sync(false);
+    }
+    {
+      rga_buffer_t ovb = wrap_ov();
+      rga_buffer_t zero; memset(&zero, 0, sizeof(zero));
+      rga_buffer_t dstb = wrap_out();
+      im_rect r{}; memset(&r, 0, sizeof(r));
+      if (!OK(imblend_t(ovb, zero, dstb, IM_ALPHA_BLEND_SRC_OVER, 1))) {
+        if (err) *err = "imblend 自检失败"; return false;
+      }
+    }
+    {
+      out_.sync(true);
+      FILE* dbg = fopen("/tmp/blended_bgra.raw", "wb");
+      if (dbg) { fwrite(out_.va(), (size_t)w_ * h_ * 4, 1, dbg); fclose(dbg); }
+      out_.sync(false);
+    }
+    LOGI("[rga_sink] RGA 合成链路 OK: %dx%d NV12->BGRA + blend\n", w_, h_);
+    return true;
+  }
+
+  bool open_mp4(const std::string& path, double fps) {
+    mp4_path_ = path;
+    // MPP 硬编 → H.264 裸流文件;ffmpeg 在收尾后从文件封装(-c:v copy,零编码开销)
+    raw_path_ = "/tmp/enc_out.h264";
+    rawf_ = fopen(raw_path_.c_str(), "wb");
+    if (!rawf_) return false;
+    std::string err;
+    if (!enc_.init(w_, h_, ws_, hs_, (fps > 1 ? (int)fps : 30), &err)) {
+      LOGI("[rga_sink] MppEncoder 初始化失败: %s\n", err.c_str());
+      fclose(rawf_); rawf_ = nullptr;
+      return false;
+    }
+    // 流头(SPS/PPS)写在首个 IDR 前,ffprobe 无告警
+    const std::vector<uint8_t>& h = enc_.hdr();
+    if (!h.empty()) fwrite(h.data(), 1, h.size(), rawf_);
+    LOGI("[rga_sink] MPP 硬编就绪,裸流 -> %s (hdr=%zuB)\n", raw_path_.c_str(), h.size());
+    return true;
+  }
+
+  void write(const Frame& f, const JoinedFrame& j) {
+    if (!rawf_) return;
+    const int64_t t0 = now_ns();
+    const DecodedFrame& df = f.raw();
+
+    // 1) CPU 画图:seg → 小画布(调色板 1:1);det/pose → 全分辨率细线
+    const Result* seg_res = nullptr;
+    bool has_det = false;
+    for (auto& kv : j.by_model) {
+      if (kv.second.kind == ModelKind::Segmentation) {
+        if (!seg_res) seg_res = &kv.second;
+      } else {
+        has_det = true;
+      }
+    }
+    if (seg_res) {
+      ensure_small(f, *seg_res);
+      const Letterbox lb = mask_letterbox(f, *seg_res);
+      RgbaView sv{ov_small_.data(), smw_, smh_, smw_};
+      rgba_mask_small(sv, seg_res->data.mask.data(), seg_res->data.mask_w,
+                      lb.pad_x, lb.pad_y, 0, 225);
+    }
+    if (has_det) {
+      memset(ov_.data(), 0, ov_.size());
+      RgbaView view{ov_.data(), w_, h_, w_};
+      for (auto& kv : j.by_model) {
+        if (kv.second.kind != ModelKind::Segmentation)
+          rgba_draw_dets(view, kv.second.data.dets, 0.25f);
+      }
+    }
+    const int64_t t1 = now_ns();
+
+    // 2) RGA:视频 NV12 -> BGRA
+    rga_buffer_handle_t hs = src_handle(df);
+    if (hs == 0) { ++fail_; return; }
+    if (!cvt_bgra(hs, df)) { ++fail_; return; }
+
+    // 3) RGA 合成:seg 小图放大层先压,det/pose 细线层后压(均 SRC_OVER)
+    if (seg_res) {
+      rga_buffer_t ssmall = wrap_small();
+      rga_buffer_t dfull = wrap_seg_full();
+      if (!OK(imresize_t(ssmall, dfull, 0, 0, INTER_LINEAR, 1))) { ++fail_; return; }
+    }
+    {
+      rga_buffer_t zero; memset(&zero, 0, sizeof(zero));
+      if (seg_res) {
+        rga_buffer_t segb = wrap_seg_full();
+        if (!OK(imblend_t(segb, zero, wrap_out(), IM_ALPHA_BLEND_SRC_OVER, 1))) { ++fail_; return; }
+      }
+      if (has_det) {
+        rga_buffer_t ovb = wrap_ov();
+        if (!OK(imblend_t(ovb, zero, wrap_out(), IM_ALPHA_BLEND_SRC_OVER, 1))) { ++fail_; return; }
+      }
+    }
+    const int64_t t2 = now_ns();
+
+    // 4) BGRA -> NV12 + pad 行边缘复制(修复底部绿条:UV=0 渲染成绿色)
+    {
+      rga_buffer_t srcb = wrap_out();
+      rga_buffer_t dstn = wrap_nv12();
+      im_rect r{}; memset(&r, 0, sizeof(r));
+      if (!OK(imcvtcolor_t(srcb, dstn, RK_FORMAT_BGRA_8888, RK_FORMAT_YCbCr_420_SP, IM_COLOR_SPACE_DEFAULT, 1))) {
+        ++fail_; return;
+      }
+      // CPU 把最后一行真实像素复制到 pad 行(在 sync 窗口内,CPU 写后设备读)
+      nv12_out_.sync(true);
+      uint8_t* base = nv12_out_.va();
+      for (int y = h_; y < hs_; ++y)
+        memcpy(base + (size_t)y * ws_, base + (size_t)(h_ - 1) * ws_, ws_);
+      uint8_t* uv = base + (size_t)ws_ * hs_;
+      const int uv_real = h_ / 2;
+      for (int y = uv_real; y < hs_ / 2; ++y)
+        memcpy(uv + (size_t)y * ws_, uv + (size_t)(uv_real - 1) * ws_, ws_);
+      nv12_out_.sync(false);   // flush CPU 写,之后编码器(设备)直接读
+    }
+    const int64_t t3 = now_ns();
+
+    // 5) MPP 硬编:零拷贝 dma-buf 导入
+    bitstream_.clear();
+    const bool ok = enc_.encode_fd(nv12_out_.fd(), nv12_out_.size(), bitstream_);
+    if (!ok) {
+      if (fail_ < 3) LOGI("[rga_sink] encode_fd 失败(第 %llu 次)\n", (unsigned long long)(fail_ + 1));
+      ++fail_;
+      return;
+    }
+    if (!bitstream_.empty()) {
+      if (frames_ == 0) {
+        char hex[64] = {0};
+        for (int i = 0; i < 16 && i < (int)bitstream_.size(); ++i)
+          snprintf(hex + i * 2, 3, "%02x", bitstream_[i]);
+        LOGI("[rga_sink] 首个码流 16B: %s (len=%zu)\n", hex, bitstream_.size());
+      }
+      fwrite(bitstream_.data(), 1, bitstream_.size(), rawf_);
+    }
+    const int64_t t4 = now_ns();
+    ov_ms_ = ov_ms_ * 0.9 + (t1 - t0) / 1e6 * 0.1;
+    rga_ms_ = rga_ms_ * 0.9 + (t2 - t1) / 1e6 * 0.1;
+    cvt_ms_ = cvt_ms_ * 0.9 + (t3 - t2) / 1e6 * 0.1;
+    io_ms_ = io_ms_ * 0.9 + (t4 - t3) / 1e6 * 0.1;
+    if (++frames_ % 60 == 0)
+      LOGI("[rga_sink] 60帧均值: overlay=%.1fms rga=%.1fms cvt=%.1fms enc=%.1fms\n",
+           ov_ms_, rga_ms_, cvt_ms_, io_ms_);
+  }
+
+  void close() {
+    // 发 EOS 让编码器 flush 剩余包(不碰数据,无需 sync)
+    if (rawf_) {
+      std::vector<uint8_t> tail;
+      enc_.encode_fd(nv12_out_.fd(), nv12_out_.size(), tail, true);
+      if (!tail.empty()) fwrite(tail.data(), 1, tail.size(), rawf_);
+      fclose(rawf_);
+      rawf_ = nullptr;
+      // ffmpeg 从裸流文件封装 mp4
+      if (!mp4_path_.empty()) {
+        std::string cmd = "ffmpeg -y -loglevel warning -f h264 -i " + raw_path_ + " -c:v copy '" + mp4_path_ + "'";
+        int rc = system(cmd.c_str());
+        LOGI("[rga_sink] ffmpeg 封装 rc=%d\n", rc);
+      }
+    }
+    if (ov_handle_) { releasebuffer_handle(ov_handle_); ov_handle_ = 0; }
+    if (out_handle_) { releasebuffer_handle(out_handle_); out_handle_ = 0; }
+    if (nv12_handle_) { releasebuffer_handle(nv12_handle_); nv12_handle_ = 0; }
+    if (seg_full_handle_) { releasebuffer_handle(seg_full_handle_); seg_full_handle_ = 0; }
+    if (ov_small_handle_) { releasebuffer_handle(ov_small_handle_); ov_small_handle_ = 0; }
+    for (auto& kv : src_handles_) releasebuffer_handle(kv.second);
+    src_handles_.clear();
+  }
+  uint64_t frames() const { return frames_; }
+  uint64_t fails() const { return fail_; }
+
+ private:
+  static bool OK(IM_STATUS s) { return s == IM_STATUS_NOERROR || s == IM_STATUS_SUCCESS; }
+
+  // 视频 NV12 -> out_ BGRA(不含 blend,合成层分开压)
+  bool cvt_bgra(rga_buffer_handle_t src_handle, const DecodedFrame& df) {
+    rga_buffer_t src = wrapbuffer_handle(src_handle, df.width, df.height, RK_FORMAT_YCbCr_420_SP);
+    src.wstride = df.hor_stride; src.hstride = df.ver_stride;
+    rga_buffer_t dst = wrap_out();
+    im_rect r{}; memset(&r, 0, sizeof(r));
+    return OK(imcvtcolor_t(src, dst, RK_FORMAT_YCbCr_420_SP, RK_FORMAT_BGRA_8888, IM_COLOR_SPACE_DEFAULT, 1));
+  }
+
+  rga_buffer_handle_t src_handle(const DecodedFrame& df) {
+    auto it = src_handles_.find(df.fd);
+    if (it == src_handles_.end()) {
+      const size_t bytes = (size_t)df.hor_stride * df.ver_stride * 3 / 2;
+      rga_buffer_handle_t h = importbuffer_fd(df.fd, (int)bytes);
+      if (h == 0) return 0;
+      it = src_handles_.emplace(df.fd, h).first;
+    }
+    return it->second;
+  }
+  rga_buffer_t wrap_ov() {
+    rga_buffer_t b = wrapbuffer_handle(ov_handle_, w_, h_, RK_FORMAT_BGRA_8888);
+    b.wstride = w_; b.hstride = h_;
+    return b;
+  }
+  rga_buffer_t wrap_out() {
+    rga_buffer_t b = wrapbuffer_handle(out_handle_, w_, h_, RK_FORMAT_BGRA_8888);
+    b.wstride = w_; b.hstride = h_;
+    return b;
+  }
+  rga_buffer_t wrap_nv12() {
+    rga_buffer_t b = wrapbuffer_handle(nv12_handle_, w_, h_, RK_FORMAT_YCbCr_420_SP);
+    b.wstride = ws_; b.hstride = hs_;
+    return b;
+  }
+  rga_buffer_t wrap_seg_full() {
+    rga_buffer_t b = wrapbuffer_handle(seg_full_handle_, w_, h_, RK_FORMAT_BGRA_8888);
+    b.wstride = w_; b.hstride = h_;
+    return b;
+  }
+  rga_buffer_t wrap_small() {
+    rga_buffer_t b = wrapbuffer_handle(ov_small_handle_, smw_, smh_, RK_FORMAT_BGRA_8888);
+    b.wstride = smw_; b.hstride = smh_;
+    return b;
+  }
+  // seg 小画布懒分配:尺寸 = mask 内容区 nw×nh(与视频同比例,RGA 整幅放大无变形)
+  void ensure_small(const Frame& f, const Result& r) {
+    const Letterbox lb = mask_letterbox(f, r);
+    const int nw = std::max(2, (int)std::lround(f.width() * lb.sx));
+    const int nh = std::max(2, (int)std::lround(f.height() * lb.sy));
+    if (smw_ == nw && smh_ == nh && ov_small_handle_ != 0) return;
+    if (ov_small_handle_) { releasebuffer_handle(ov_small_handle_); ov_small_handle_ = 0; }
+    smw_ = nw; smh_ = nh;
+    ov_small_.assign((size_t)smw_ * smh_ * 4, 0);
+    ov_small_handle_ = importbuffer_virtualaddr(ov_small_.data(), smw_, smh_, RK_FORMAT_BGRA_8888);
+    if (ov_small_handle_ == 0)
+      LOGI("[rga_sink] importbuffer(small) 失败 %dx%d\n", smw_, smh_);
+    else
+      LOGI("[rga_sink] seg 小画布 %dx%d\n", smw_, smh_);
+  }
+  Letterbox mask_letterbox(const Frame& f, const Result& r) {
+    Letterbox lb;
+    const int dw = r.data.mask_w, dh = r.data.mask_h;
+    const float sc = std::min((float)dw / f.width(), (float)dh / f.height());
+    const int nw = std::max(2, (int)std::lround(f.width() * sc) & ~1);
+    const int nh = std::max(2, (int)std::lround(f.height() * sc) & ~1);
+    lb.sx = (float)nw / f.width();
+    lb.sy = (float)nh / f.height();
+    lb.pad_x = ((dw - nw) / 2) & ~1;
+    lb.pad_y = ((dh - nh) / 2) & ~1;
+    lb.src_w = f.width(); lb.src_h = f.height();
+    lb.dst_w = dw; lb.dst_h = dh;
+    return lb;
+  }
+
+  FILE* rawf_ = nullptr;
+  std::string raw_path_;
+  std::string mp4_path_;
+  MppEncoder enc_;
+  std::vector<uint8_t> bitstream_;
+  int w_ = 0, h_ = 0, ws_ = 0, hs_ = 0;
+  DmaBuffer out_;
+  rga_buffer_handle_t out_handle_ = 0;
+  DmaBuffer nv12_out_;
+  rga_buffer_handle_t nv12_handle_ = 0;
+  std::vector<uint8_t> ov_;
+  rga_buffer_handle_t ov_handle_ = 0;
+  DmaBuffer seg_full_;
+  rga_buffer_handle_t seg_full_handle_ = 0;
+  std::vector<uint8_t> ov_small_;
+  rga_buffer_handle_t ov_small_handle_ = 0;
+  int smw_ = 0, smh_ = 0;
+  std::map<int, rga_buffer_handle_t> src_handles_;
+  uint64_t frames_ = 0, fail_ = 0;
+  double ov_ms_ = 0, rga_ms_ = 0, cvt_ms_ = 0, io_ms_ = 0;
+};

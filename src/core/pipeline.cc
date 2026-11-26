@@ -14,7 +14,8 @@ bool Pipeline::load_yaml(const std::string& path, std::string* err) {
   // CLI 传了 --out 就不用 yaml 里的空值覆盖
   std::string yout = root->str("out", "");
   if (!yout.empty()) cfg_.out_mp4 = yout;
-  cfg_.max_frames = root->int_("max_frames", cfg_.max_frames);
+  // yaml 里 max_frames 只有正数才覆盖(CLI --max-frames 优先;0/缺省 = 跟随 CLI)
+  { int mf = root->int_("max_frames", -1); if (mf > 0) cfg_.max_frames = mf; }
   cfg_.warmup_frames = root->int_("warmup", cfg_.warmup_frames);
   cfg_.pace = root->bool_("pace", cfg_.pace);
 
@@ -146,9 +147,9 @@ int Pipeline::run() {
 void Pipeline::decode_loop() {
   ThreadPool::pin_cpu(cfg_.cpu_a55[0]);
   long sent = 0;
-  bool sink_open = false;
   std::map<std::string, uint64_t> last_ver;
   JoinedFrame draw;
+  bool sink_ready = false, sink_open = false;
   // 实时节流:按视频帧率 pacing,解码不抢跑(模型跟不上才会丢帧)
   const double src_fps = dec_.fps() > 1 ? dec_.fps() : 30.0;
   const std::chrono::nanoseconds frame_dt{(long long)(1e9 / src_fps)};
@@ -159,20 +160,31 @@ void Pipeline::decode_loop() {
     Frame f = Frame::share(std::move(df), &dec_);
     // sink 要在 dispatch 前多拿一份引用(dispatch 会释放解码线程那份)
     Frame keep;
-    const bool want_out = !cfg_.out_mp4.empty() || cfg_.out_stdout;
+    const bool want_out = !cfg_.out_mp4.empty();
     if (want_out) keep = f;
     disp_.dispatch(f);  // 内部会 release 解码线程那份;subs 各持一份
     if (want_out) {
-      if (!sink_open) {
-        sink_.prepare(keep.width(), keep.height());
-        if (!cfg_.out_mp4.empty())
-          sink_open = sink_.open_mp4(cfg_.out_mp4, keep.width(), keep.height(), dec_.fps());
-        else
-          sink_open = sink_.open_stdout();
+      if (!sink_ready) {
+        sink_ready = true;
+        std::string err;
+        if (!rga_sink_.setup(keep, &err)) {
+          LOGE("[sink] RGA 合成初始化失败: %s\n", err.c_str());
+          keep.release();
+          running_ = false;
+          break;
+        }
+        sink_open = rga_sink_.open_mp4(cfg_.out_mp4, dec_.fps());
+        if (!sink_open) {
+          LOGE("[sink] 编码器/输出文件初始化失败,退出\n");
+          keep.release();
+          running_ = false;
+          break;
+        }
+        LOGI("[sink] overlay 走 RGA 合成 + MPP 硬编\n");
       }
-      // latest 模式:只有结果更新才重画,避免每帧拷 mask + 全屏 overlay
+      // latest 模式:只有结果更新才重画
       if (agg_.latest_if_newer(last_ver, draw)) {
-        sink_.write(keep, draw);
+        rga_sink_.write(keep, draw);
       }
       keep.release();
     }
@@ -183,6 +195,7 @@ void Pipeline::decode_loop() {
       std::this_thread::sleep_until(next_slot);
     }
   }
+  rga_sink_.close();
   disp_.stop_all();
   // 等 NPU / Post 把剩余 job 做完(最多 5s),否则短跑会丢尾巴
   auto t0 = now_ns();
@@ -191,7 +204,6 @@ void Pipeline::decode_loop() {
   rga_.stop();
   npu_.stop();
   post_.stop();
-  sink_.close();
   running_ = false;
   LOGI("[summary] frames=%ld npu_q=%zu post_q=%zu\n", sent, q_npu_.size(), q_post_.size());
 }
@@ -203,6 +215,5 @@ void Pipeline::stop() {
   npu_.stop();
   post_.stop();
   mon_.stop();
-  sink_.close();
   if (decode_th_.joinable()) decode_th_.join();
 }

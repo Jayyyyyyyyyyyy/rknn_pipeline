@@ -148,6 +148,28 @@ class Monitor {
       LOGI("SIGSEGV si_addr=%p pc=%llx lr=%llx sp=%llx\n", si->si_addr,
            (unsigned long long)c->uc_mcontext.pc, (unsigned long long)c->uc_mcontext.regs[30],
            (unsigned long long)c->uc_mcontext.sp);
+      // 打印更多寄存器 + pc 所在库,方便定位
+      LOGI("  x0=%llx x1=%llx x2=%llx x19=%llx x20=%llx\n",
+           (unsigned long long)c->uc_mcontext.regs[0], (unsigned long long)c->uc_mcontext.regs[1],
+           (unsigned long long)c->uc_mcontext.regs[2], (unsigned long long)c->uc_mcontext.regs[19],
+           (unsigned long long)c->uc_mcontext.regs[20]);
+      {
+        unsigned long long pc = c->uc_mcontext.pc;
+        FILE* mf = fopen("/proc/self/maps", "r");
+        if (mf) {
+          char line[512];
+          while (fgets(line, sizeof line, mf)) {
+            unsigned long long lo = 0, hi = 0;
+            if (sscanf(line, "%llx-%llx", &lo, &hi) == 2 && pc >= lo && pc < hi) {
+              char* p = strchr(line, '/');
+              LOGI("  pc in [%llx-%llx] %s", lo, hi, p ? p : "anon");
+              LOGI("  lib_off=%llx\n", pc - lo);
+              break;
+            }
+          }
+          fclose(mf);
+        }
+      }
       _exit(139);
     };
     sa.sa_flags = SA_SIGINFO;

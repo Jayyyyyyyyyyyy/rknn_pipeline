@@ -13,7 +13,7 @@
 #include "../dispatcher/dispatcher.h"
 #include "../models/models.h"
 #include "../monitor/monitor.h"
-#include "../sink/sink.h"
+#include "../sink/rga_sink.h"
 #include "../source/mpp_decoder.h"
 #include "../utils/yaml.h"
 #include "scheduler/npu_exec.h"
@@ -22,8 +22,7 @@
 
 struct PipelineConfig {
   std::string video;
-  std::string out_mp4;   // 空 = 不写
-  bool out_stdout = false;
+  std::string out_mp4;   // 空 = 不写视频(纯跑分模式)
   int max_frames = 0;
   int warmup_frames = 0;
   // cpu 绑核
@@ -38,7 +37,7 @@ struct PipelineConfig {
   int monitor_period_ms = 1000;
   bool monitor_console = true;
   std::string monitor_jsonl;
-  bool pace = false;  // true = 解码按视频帧率节流:完整跑完,基本不丢帧
+  bool pace = false;          // true = 解码按视频帧率节流:完整跑完,基本不丢帧
   std::vector<ModelConfig> models;
 };
 
@@ -73,7 +72,7 @@ class Pipeline {
   sched::RgaExecutor rga_{mon_, nullptr};
   sched::NpuExecutor npu_{mon_, nullptr};
   sched::PostExecutor post_{mon_, nullptr};
-  Sink sink_;
+  RgaSink rga_sink_;
   std::thread decode_th_;
   std::atomic<bool> running_{false};
   TraceRing* ring_rga_ = nullptr;
