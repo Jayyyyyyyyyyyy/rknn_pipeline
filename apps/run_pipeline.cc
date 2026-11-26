@@ -4,6 +4,7 @@
 //   run_pipeline --video x.mp4 --models det=path,pose=path,seg=path [--out out.mp4] [--max-frames N]
 //   run_pipeline --info
 #include <cmath>
+#include <csignal>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -29,7 +30,10 @@ static void usage() {
       "  --npu-workers N    默认 3\n"
       "  --monitor-jsonl F  统计写 JSONL\n"
       "  --no-monitor       关闭终端表格\n"
-      "  --pace              解码按视频帧率节流(完整跑完不丢帧;不带 --out 时推荐加)\n");
+      "  --pace              解码按视频帧率节流(完整跑完不丢帧;不带 --out 时推荐加)\n"
+      "  --cam-size WxH      UVC 摄像头分辨率(默认 1920x1080)\n"
+      "  --cam-fps N         UVC 摄像头帧率(默认 30)\n"
+      "  --rtsp URL          推流到 MediaMTX,如 rtsp://127.0.0.1:8554/live\n");
 }
 
 static ModelKind guess_kind(const std::string& path) {
@@ -41,8 +45,15 @@ static ModelKind guess_kind(const std::string& path) {
   return ModelKind::Detection;
 }
 
+static volatile sig_atomic_t g_sig_stop = 0;
+static void on_sig_stop(int) { g_sig_stop = 1; }
+
 int main(int argc, char** argv) {
+  signal(SIGINT, on_sig_stop);
+  signal(SIGTERM, on_sig_stop);
+
   PipelineConfig cfg;
+  cfg.ext_stop = &g_sig_stop;
   std::string yaml;
   // CLI 追加模型
   struct CliModel { std::string name, path; int every_n = -1, priority = -1; };
@@ -53,8 +64,9 @@ int main(int argc, char** argv) {
     auto val = [&](std::string& d) { if (i + 1 >= argc) return false; d = argv[++i]; return true; };
     std::string t;
     if (k == "--config") { if (!val(yaml)) return usage(), 1; }
-    else if (k == "--video") { if (!val(cfg.video)) return usage(), 1; }
-    else if (k == "--out") { if (!val(cfg.out_mp4)) return usage(), 1; }
+    else if (k == "--video") { if (!val(cfg.video)) return usage(), 1; cfg.video_from_cli = true; }
+    else if (k == "--out") { if (!val(cfg.out_mp4)) return usage(), 1; cfg.out_from_cli = true; }
+    else if (k == "--rtsp") { if (!val(cfg.rtsp_url)) return usage(), 1; cfg.rtsp_from_cli = true; }
     else if (k == "--max-frames") { if (i + 1 >= argc) return usage(), 1; cfg.max_frames = atoi(argv[++i]); }
     else if (k == "--warmup") { if (i + 1 >= argc) return usage(), 1; cfg.warmup_frames = atoi(argv[++i]); }
     else if (k == "--npu-workers") { if (i + 1 >= argc) return usage(), 1; cfg.npu_workers = atoi(argv[++i]); }
@@ -62,6 +74,14 @@ int main(int argc, char** argv) {
     else if (k == "--monitor-jsonl") { if (!val(cfg.monitor_jsonl)) return usage(), 1; }
     else if (k == "--no-monitor") { cfg.monitor_console = false; }
     else if (k == "--pace") { cfg.pace = true; }  // 按视频帧率节流解码,完整跑完不丢帧
+    else if (k == "--cam-size") {
+      if (!val(t)) return usage(), 1;
+      auto x = t.find('x');
+      if (x == std::string::npos) { LOGI("--cam-size 需要 WxH 格式\n"); return usage(), 1; }
+      cfg.cam_w = atoi(t.substr(0, x).c_str());
+      cfg.cam_h = atoi(t.substr(x + 1).c_str());
+    }
+    else if (k == "--cam-fps") { if (i + 1 >= argc) return usage(), 1; cfg.cam_fps = atoi(argv[++i]); }
     else if (k == "--model") {
       if (!val(t)) return usage(), 1;
       // path 或 name=path

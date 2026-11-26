@@ -84,7 +84,7 @@ class Frame {
   void set_t_capture(int64_t ns) { t_capture_ns_ = ns; }
   const DecodedFrame& raw() const { return df_; }
 
-  // 消费完调用;引用计数归零才真正 release MPP frame
+  // 消费完调用;引用计数归零才真正 release 解码帧
   void release() {
     if (!owner_) return;
     if (refs_->fetch_sub(1, std::memory_order_acq_rel) == 1) {
@@ -94,7 +94,7 @@ class Frame {
   }
 
   // Dispatcher 创建共享帧时调用(内部)
-  static Frame share(DecodedFrame df, Mp4MppDecoder* owner) {
+  static Frame share(DecodedFrame df, FrameSource* owner) {
     Frame f(std::move(df));
     f.owner_ = owner;
     f.refs_ = std::make_shared<std::atomic<int>>(1);
@@ -107,7 +107,7 @@ class Frame {
     if (refs_) refs_->fetch_add(1, std::memory_order_relaxed);
   }
   DecodedFrame df_{};
-  Mp4MppDecoder* owner_ = nullptr;
+  FrameSource* owner_ = nullptr;
   std::shared_ptr<std::atomic<int>> refs_;
   int64_t t_capture_ns_ = 0;
 };

@@ -15,6 +15,7 @@
 #include "../monitor/monitor.h"
 #include "../sink/rga_sink.h"
 #include "../source/mpp_decoder.h"
+#include "../source/uvc_decoder.h"
 #include "../utils/yaml.h"
 #include "scheduler/npu_exec.h"
 #include "scheduler/post_exec.h"
@@ -23,6 +24,10 @@
 struct PipelineConfig {
   std::string video;
   std::string out_mp4;   // 空 = 不写视频(纯跑分模式)
+  bool video_from_cli = false;  // CLI --video 优先于 yaml
+  bool out_from_cli = false;
+  bool rtsp_from_cli = false;
+  std::string rtsp_url;  // 空 = 不推流;如 rtsp://127.0.0.1:8554/live
   int max_frames = 0;
   int warmup_frames = 0;
   // cpu 绑核
@@ -38,6 +43,9 @@ struct PipelineConfig {
   bool monitor_console = true;
   std::string monitor_jsonl;
   bool pace = false;          // true = 解码按视频帧率节流:完整跑完,基本不丢帧
+  // UVC 摄像头(video 为 /dev/video* 时生效;0 = 默认 1920x1080@30)
+  int cam_w = 0, cam_h = 0, cam_fps = 0;
+  volatile int* ext_stop = nullptr;  // SIGINT/SIGTERM 停止标志(Ctrl-C 优雅收尾)
   std::vector<ModelConfig> models;
 };
 
@@ -72,6 +80,7 @@ class Pipeline {
   sched::RgaExecutor rga_{mon_, nullptr};
   sched::NpuExecutor npu_{mon_, nullptr};
   sched::PostExecutor post_{mon_, nullptr};
+  std::unique_ptr<FrameSource> src_;
   RgaSink rga_sink_;
   std::thread decode_th_;
   std::atomic<bool> running_{false};

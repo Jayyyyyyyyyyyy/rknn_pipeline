@@ -4,6 +4,8 @@
 #include <string>
 #include <rk_mpi.h>
 
+#include "frame_source.h"
+
 struct AVFormatContext;
 struct AVBSFContext;
 struct AVPacket;
@@ -17,17 +19,17 @@ struct DecodedFrame {
   long seq = 0;
 };
 
-class Mp4MppDecoder {
+class Mp4MppDecoder : public FrameSource {
  public:
-  ~Mp4MppDecoder();
+  ~Mp4MppDecoder() override;
   bool open(const std::string& path, std::string* err);
-  bool next(DecodedFrame& out);          // false = 视频结束
-  void release(DecodedFrame& f);
+  bool next(DecodedFrame& out) override;          // false = 视频结束
+  void release(DecodedFrame& f) override;
   static void cpu_begin(const DecodedFrame& f);  // CPU 读写前:cache 同步
   static void cpu_end(const DecodedFrame& f);    // CPU 写完后
-  double fps() const { return fps_; }
-  int width() const { return width_; }
-  int height() const { return height_; }
+  double fps() const override { return fps_; }
+  int width() const override { return width_; }
+  int height() const override { return height_; }
 
  private:
   bool feed_one();

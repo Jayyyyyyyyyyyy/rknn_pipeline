@@ -126,6 +126,7 @@ class MppEncoder {
     return true;
   }
 
+  bool last_packet_is_key() const { return out_is_key_; }
   const std::vector<uint8_t>& hdr() const { return hdr_; }
 
   // 输入 NV12 dma-buf fd:零拷贝导入(外部 EXT_DMA 组,同 fd 只导入一次)
@@ -178,6 +179,16 @@ class MppEncoder {
       size_t len = mpp_packet_get_length(out_pkt);
       bool is_eos = mpp_packet_get_eos(out_pkt) != 0;
       if (p && len) {
+        // Annex-B: 00 00 01 5x / 00 00 00 01 5x → NAL 类型 5 = IDR
+        const uint8_t* b = (const uint8_t*)p;
+        bool key = false;
+        for (size_t i = 0; i + 4 <= len; ++i) {
+          if (b[i] == 0 && b[i+1] == 0 && (b[i+2] == 1 || (b[i+2] == 0 && b[i+3] == 1))) {
+            const uint8_t* nal = b[i+2] == 1 ? b + i + 3 : b + i + 4;
+            if (nal < b + len && (*nal & 0x1F) == 5) { key = true; break; }
+          }
+        }
+        if (key) out_is_key_ = true;
         out.insert(out.end(), (const uint8_t*)p, (const uint8_t*)p + len);
         got = true;
       }
@@ -242,6 +253,7 @@ class MppEncoder {
   std::vector<uint8_t> hdr_;
   int w_ = 0, h_ = 0, ws_ = 0, hs_ = 0, fps_ = 30;
   int64_t pts_ = 0;
+  bool out_is_key_ = false;
   uint64_t fail_ = 0, empty_ = 0;
   size_t md_size_ = 0;
 };

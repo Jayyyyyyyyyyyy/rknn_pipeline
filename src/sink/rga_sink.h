@@ -28,6 +28,7 @@
 #include "../source/mpp_decoder.h"
 #include "rgba_draw.h"
 #include "mpp_encoder.h"
+#include "rtsp_pusher.h"
 
 namespace rk {
 inline void dma_buf_sync(int fd, bool begin) {
@@ -143,27 +144,47 @@ class RgaSink {
     return true;
   }
 
+  // MPP 硬编初始化(RTSP / mp4 共用);失败返回 false
+  bool init_encoder(double fps) {
+    if (enc_inited_) return true;
+    std::string err;
+    if (!enc_.init(w_, h_, ws_, hs_, (fps > 1 ? (int)fps : 30), &err)) {
+      LOGI("[rga_sink] MppEncoder 初始化失败: %s\n", err.c_str());
+      return false;
+    }
+    enc_inited_ = true;
+    LOGI("[rga_sink] MPP 硬编就绪 (hdr=%zuB)\n", enc_.hdr().size());
+    return true;
+  }
+
   bool open_mp4(const std::string& path, double fps) {
     mp4_path_ = path;
+    if (!init_encoder(fps)) return false;
     // MPP 硬编 → H.264 裸流文件;ffmpeg 在收尾后从文件封装(-c:v copy,零编码开销)
     raw_path_ = "/tmp/enc_out.h264";
     rawf_ = fopen(raw_path_.c_str(), "wb");
     if (!rawf_) return false;
-    std::string err;
-    if (!enc_.init(w_, h_, ws_, hs_, (fps > 1 ? (int)fps : 30), &err)) {
-      LOGI("[rga_sink] MppEncoder 初始化失败: %s\n", err.c_str());
-      fclose(rawf_); rawf_ = nullptr;
-      return false;
-    }
     // 流头(SPS/PPS)写在首个 IDR 前,ffprobe 无告警
     const std::vector<uint8_t>& h = enc_.hdr();
     if (!h.empty()) fwrite(h.data(), 1, h.size(), rawf_);
-    LOGI("[rga_sink] MPP 硬编就绪,裸流 -> %s (hdr=%zuB)\n", raw_path_.c_str(), h.size());
+    LOGI("[rga_sink] 裸流 -> %s\n", raw_path_.c_str());
+    return true;
+  }
+
+  // RTSP 推流(MediaMTX):复用同一个 MPP 编码器,码流同时写文件 + 推网络
+  bool open_rtsp(const std::string& url, double fps) {
+    if (!init_encoder(fps)) return false;
+    std::string err;
+    if (!rtsp_.open(url, w_, h_, (fps > 1 ? (int)fps : 30), enc_.hdr(), &err)) {
+      LOGI("[rtsp] 初始化失败: %s\n", err.c_str());
+      return false;
+    }
+    LOGI("[rtsp] 推流中 -> %s\n", url.c_str());
     return true;
   }
 
   void write(const Frame& f, const JoinedFrame& j) {
-    if (!rawf_) return;
+    if (!rawf_ && rtsp_.url().empty()) return;
     const int64_t t0 = now_ns();
     const DecodedFrame& df = f.raw();
 
@@ -254,7 +275,8 @@ class RgaSink {
           snprintf(hex + i * 2, 3, "%02x", bitstream_[i]);
         LOGI("[rga_sink] 首个码流 16B: %s (len=%zu)\n", hex, bitstream_.size());
       }
-      fwrite(bitstream_.data(), 1, bitstream_.size(), rawf_);
+      if (rawf_) fwrite(bitstream_.data(), 1, bitstream_.size(), rawf_);
+      if (rtsp_.url() != "") rtsp_.write(bitstream_.data(), bitstream_.size(), frames_, enc_.last_packet_is_key());
     }
     const int64_t t4 = now_ns();
     ov_ms_ = ov_ms_ * 0.9 + (t1 - t0) / 1e6 * 0.1;
@@ -271,7 +293,10 @@ class RgaSink {
     if (rawf_) {
       std::vector<uint8_t> tail;
       enc_.encode_fd(nv12_out_.fd(), nv12_out_.size(), tail, true);
-      if (!tail.empty()) fwrite(tail.data(), 1, tail.size(), rawf_);
+      if (!tail.empty()) {
+        if (rawf_) fwrite(tail.data(), 1, tail.size(), rawf_);
+        if (rtsp_.url() != "") rtsp_.write(tail.data(), tail.size(), frames_, false);
+      }
       fclose(rawf_);
       rawf_ = nullptr;
       // ffmpeg 从裸流文件封装 mp4
@@ -281,6 +306,7 @@ class RgaSink {
         LOGI("[rga_sink] ffmpeg 封装 rc=%d\n", rc);
       }
     }
+    rtsp_.close();
     if (ov_handle_) { releasebuffer_handle(ov_handle_); ov_handle_ = 0; }
     if (out_handle_) { releasebuffer_handle(out_handle_); out_handle_ = 0; }
     if (nv12_handle_) { releasebuffer_handle(nv12_handle_); nv12_handle_ = 0; }
@@ -311,6 +337,8 @@ class RgaSink {
       rga_buffer_handle_t h = importbuffer_fd(df.fd, (int)bytes);
       if (h == 0) return 0;
       it = src_handles_.emplace(df.fd, h).first;
+      if (src_handles_.size() == 8 || src_handles_.size() == 16 || src_handles_.size() == 32)
+        LOGI("[rga_sink] src_handles_=%zu (fd 轮换? 输出 buffer 可能没回组)\n", src_handles_.size());
     }
     return it->second;
   }
@@ -370,8 +398,10 @@ class RgaSink {
   }
 
   FILE* rawf_ = nullptr;
+  bool enc_inited_ = false;
   std::string raw_path_;
   std::string mp4_path_;
+  rtsp::Pusher rtsp_;
   MppEncoder enc_;
   std::vector<uint8_t> bitstream_;
   int w_ = 0, h_ = 0, ws_ = 0, hs_ = 0;

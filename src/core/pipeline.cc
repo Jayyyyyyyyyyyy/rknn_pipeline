@@ -10,10 +10,13 @@
 bool Pipeline::load_yaml(const std::string& path, std::string* err) {
   auto root = mini::parse_file(path, err);
   if (!root) return false;
-  cfg_.video = root->str("video", cfg_.video);
-  // CLI 传了 --out 就不用 yaml 里的空值覆盖
+  // yaml 仅在对应字段未被 CLI 指定时才生效(CLI --video/--out 优先)
   std::string yout = root->str("out", "");
-  if (!yout.empty()) cfg_.out_mp4 = yout;
+  if (!yout.empty() && !cfg_.out_from_cli) cfg_.out_mp4 = yout;
+  std::string yv = root->str("video", "");
+  if (!yv.empty() && !cfg_.video_from_cli) cfg_.video = yv;
+  std::string yrtsp = root->str("rtsp", "");
+  if (!yrtsp.empty() && !cfg_.rtsp_from_cli) cfg_.rtsp_url = yrtsp;
   // yaml 里 max_frames 只有正数才覆盖(CLI --max-frames 优先;0/缺省 = 跟随 CLI)
   { int mf = root->int_("max_frames", -1); if (mf > 0) cfg_.max_frames = mf; }
   cfg_.warmup_frames = root->int_("warmup", cfg_.warmup_frames);
@@ -87,9 +90,23 @@ bool Pipeline::setup(std::string* err) {
   }
   if (!load_model_sessions(err)) return false;
 
-  // decoder
+  // 解帧源:/dev/video* = UVC 摄像头(MJPG 采集 + MPP 硬解),否则 MP4 文件
   if (!cfg_.video.empty()) {
-    if (!dec_.open(cfg_.video, err)) return false;
+    if (cfg_.video.rfind("/dev/video", 0) == 0) {
+      auto uvc = std::make_unique<UvcMjpegDecoder>();
+      const int w = cfg_.cam_w > 0 ? cfg_.cam_w : 1920;
+      const int h = cfg_.cam_h > 0 ? cfg_.cam_h : 1080;
+      const int fps = cfg_.cam_fps > 0 ? cfg_.cam_fps : 30;
+      if (!uvc->open(cfg_.video, w, h, fps, err)) return false;
+      uvc->set_stop_flag(cfg_.ext_stop);
+      src_ = std::move(uvc);
+      LOGI("[pipeline] 输入源: UVC 摄像头 %s\n", cfg_.video.c_str());
+    } else {
+      auto mp4 = std::make_unique<Mp4MppDecoder>();
+      if (!mp4->open(cfg_.video, err)) return false;
+      src_ = std::move(mp4);
+      LOGI("[pipeline] 输入源: MP4 文件 %s\n", cfg_.video.c_str());
+    }
   }
 
   // subscribers
@@ -120,7 +137,7 @@ bool Pipeline::setup(std::string* err) {
 
   std::vector<std::string> names;
   for (auto& s : sessions_) names.push_back(s->cfg.name);
-  double fps = dec_.fps() > 1 ? dec_.fps() : 30.0;
+  double fps = src_ && src_->fps() > 1 ? src_->fps() : 30.0;
   agg_.configure(cfg_.agg_mode, names, cfg_.join_window_frames, fps);
 
   mon_.set_period_ms(cfg_.monitor_period_ms);
@@ -151,16 +168,20 @@ void Pipeline::decode_loop() {
   JoinedFrame draw;
   bool sink_ready = false, sink_open = false;
   // 实时节流:按视频帧率 pacing,解码不抢跑(模型跟不上才会丢帧)
-  const double src_fps = dec_.fps() > 1 ? dec_.fps() : 30.0;
+  const double src_fps = src_ && src_->fps() > 1 ? src_->fps() : 30.0;
   const std::chrono::nanoseconds frame_dt{(long long)(1e9 / src_fps)};
   auto next_slot = std::chrono::steady_clock::now();
   while (running_.load()) {
+    if (cfg_.ext_stop && *cfg_.ext_stop != 0) {
+      LOGI("[pipeline] 收到停止信号,收尾...\n");
+      break;
+    }
     DecodedFrame df;
-    if (!dec_.next(df)) break;
-    Frame f = Frame::share(std::move(df), &dec_);
+    if (!src_->next(df)) break;
+    Frame f = Frame::share(std::move(df), src_.get());
     // sink 要在 dispatch 前多拿一份引用(dispatch 会释放解码线程那份)
     Frame keep;
-    const bool want_out = !cfg_.out_mp4.empty();
+    const bool want_out = !cfg_.out_mp4.empty() || !cfg_.rtsp_url.empty();
     if (want_out) keep = f;
     disp_.dispatch(f);  // 内部会 release 解码线程那份;subs 各持一份
     if (want_out) {
@@ -173,9 +194,14 @@ void Pipeline::decode_loop() {
           running_ = false;
           break;
         }
-        sink_open = rga_sink_.open_mp4(cfg_.out_mp4, dec_.fps());
-        if (!sink_open) {
-          LOGE("[sink] 编码器/输出文件初始化失败,退出\n");
+        // mp4 输出与 RTSP 推流可同时开;编码器共享,谁初始化成功算谁
+        bool ok_any = false;
+        if (!cfg_.out_mp4.empty())
+          ok_any = rga_sink_.open_mp4(cfg_.out_mp4, src_->fps()) || ok_any;
+        if (!cfg_.rtsp_url.empty())
+          ok_any = rga_sink_.open_rtsp(cfg_.rtsp_url, src_->fps()) || ok_any;
+        if (!ok_any) {
+          LOGE("[sink] 编码器/输出初始化失败,退出\n");
           keep.release();
           running_ = false;
           break;

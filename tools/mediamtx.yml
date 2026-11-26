@@ -1,0 +1,41 @@
+# MediaMTX 最小配置:吃 RTSP 推流,多客户端分发
+#
+# ── 新板子下载(只要这一步)───────────────────────────────────────────
+# 1. 查最新版下载地址(arm64):
+#      curl -s https://api.github.com/repos/bluenviron/mediamtx/releases/latest \
+#        | grep browser_download_url | grep linux_arm64
+# 2. 下载并解压(把 <URL> 换成上面输出的 linux_arm64.tar.gz 链接):
+#      mkdir -p ~/mediamtx && cd ~/mediamtx
+#      curl -sL -o mt.tar.gz <URL>
+#      tar xzf mt.tar.gz
+# 3. 拷贝本文件过去,启动:
+#      ./mediamtx mediamtx.yml
+#    后台:
+#      (setsid ./mediamtx mediamtx.yml > /tmp/mt.log 2>&1 < /dev/null &)
+#
+# 注意:不要用 v1.11.3 这种旧 tag 拼 URL(404);
+#       新版已去掉 hlsLowLatency 字段,本文件已适配 v1.21.x。
+#
+# ── 管线推流 ────────────────────────────────────────────────────────
+# ./build-native/run_pipeline --config configs/pipeline.yaml \
+#   --video /dev/video0 --rtsp rtsp://127.0.0.1:8554/live
+#
+# ── 观看 ────────────────────────────────────────────────────────────
+# ffplay rtsp://<板子IP>:8554/live
+# 浏览器 HLS:    http://<板子IP>:8888/live
+# 浏览器 WebRTC: http://<板子IP>:8889/live   (延迟最低)
+
+paths:
+  live:
+    # 允许任意来源推流(内网)
+    source: publisher
+
+# 默认端口
+rtspAddress: :8554
+rtspsAddress: :8555
+rtmpAddress: :1935
+hlsAddress: :8888
+webrtcAddress: :8889
+
+# 日志
+logLevel: info

@@ -35,7 +35,11 @@ rga_buffer_handle_t RgaLetterbox::src_handle(int fd, size_t size) {
   auto it = src_handles_.find(fd);
   if (it != src_handles_.end()) return it->second;
   rga_buffer_handle_t h = importbuffer_fd(fd, (int)size);
-  if (h != 0) src_handles_[fd] = h;
+  if (h != 0) {
+    src_handles_[fd] = h;
+    if (src_handles_.size() == 8 || src_handles_.size() == 16 || src_handles_.size() == 32)
+      LOGI("[letterbox] src_handles_=%zu (fd 轮换? 输出 buffer 可能没回组)\n", src_handles_.size());
+  }
   return h;
 }
 
