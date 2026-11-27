@@ -40,6 +40,12 @@ aggregator:
   mode: latest          # latest | window
   join_window_frames: 3
 
+label:                # 检测框标签(类别名+置信度,画在框内左上角,随框线一次 blend)
+  enable: true
+  size: 20            # 大字号(框高足够时)
+  size_small: 14      # 小字号(大字号放不下时降级)
+  alpha: 180          # 标签底色不透明度(0-255)
+
 monitor:
   period_ms: 1000
   console: true

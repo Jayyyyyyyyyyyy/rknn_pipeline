@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>检测框标签绘制方案 · 可行性评估</title>
+<style>
+  :root{
+    --bg:#faf9f7; --ink:#1a1a18; --mut:#6b675f; --line:#d8d4cc; --line2:#e8e5df;
+    --accent:#0f6b5c; --accent2:#0a4f44; --bad:#a83232; --warn:#8a6d1a;
+    --card:#ffffff; --soft:#f2f0ec;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{background:var(--bg);color:var(--ink);font:15px/1.75 "Source Han Serif SC","Noto Serif CJK SC","Songti SC",serif;padding:44px 22px;max-width:920px;margin:0 auto}
+  .wrap{max-width:920px;margin:0 auto}
+  h1{font-size:30px;font-weight:700;letter-spacing:.02em;line-height:1.3;margin-bottom:8px}
+  h2{font-size:19px;font-weight:700;margin:44px 0 14px;padding-top:18px;border-top:1px solid var(--line);letter-spacing:.02em}
+  h2 .no{color:var(--accent);font-family:ui-monospace,Menlo,monospace;font-size:14px;margin-right:10px;font-weight:600}
+  .meta{color:var(--mut);font-size:13px;margin-bottom:30px;font-family:-apple-system,"PingFang SC",sans-serif}
+  .meta b{color:var(--ink);font-weight:600}
+  p{margin:10px 0}
+  .lead{font-size:16.5px;line-height:1.85}
+  .lead b{color:var(--accent2)}
+  code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.88em;background:var(--soft);padding:1px 5px;border-radius:2px}
+  pre{background:#23231f;color:#e8e6df;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;line-height:1.65;padding:16px 18px;border-radius:3px;overflow-x:auto;margin:14px 0}
+  pre .c{color:#8f9a8c} 
+  .panel{border:1px solid var(--line);background:var(--card);padding:20px 24px;margin:16px 0}
+  .panel .pt{font-size:13px;font-weight:700;letter-spacing:.14em;color:var(--accent);margin-bottom:12px;font-family:-apple-system,"PingFang SC",sans-serif}
+  .verdict{border-left:3px solid var(--accent);background:var(--card);padding:18px 22px;margin:18px 0}
+  .verdict .vt{font-size:17px;font-weight:700;margin-bottom:6px}
+  .verdict .vd{color:var(--mut);font-size:14px}
+  table{width:100%;border-collapse:collapse;font-size:13.5px;margin:14px 0;font-family:-apple-system,"PingFang SC",sans-serif}
+  th{font-weight:600;text-align:left;padding:9px 12px;border-bottom:2px solid var(--ink);font-size:12.5px;letter-spacing:.04em}
+  td{padding:9px 12px;border-bottom:1px solid var(--line2);vertical-align:top}
+  tr:last-child td{border-bottom:none}
+  td b{font-weight:600}
+  .tag{display:inline-block;font-size:11px;font-weight:700;padding:1px 8px;border:1px solid;border-radius:2px;font-family:ui-monospace,Menlo,monospace;letter-spacing:.05em}
+  .tag.yes{color:var(--accent);border-color:var(--accent)}
+  .tag.mod{color:var(--warn);border-color:var(--warn)}
+  .tag.no{color:var(--bad);border-color:var(--bad)}
+  .tag.new{color:#4a5cc5;border-color:#4a5cc5}
+  .metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:0;border:1px solid var(--line);margin:16px 0;background:var(--card)}
+  .metrics>div{padding:16px 18px;border-right:1px solid var(--line2)}
+  .metrics>div:last-child{border-right:none}
+  .metrics .k{font-size:12px;color:var(--mut);font-family:-apple-system,"PingFang SC",sans-serif;letter-spacing:.06em;margin-bottom:4px}
+  .metrics .v{font-size:22px;font-weight:700;font-variant-numeric:tabular-nums;font-family:-apple-system,"PingFang SC",sans-serif}
+  .metrics .v.good{color:var(--accent)}
+  .metrics .v.info{color:var(--ink)}
+  .metrics .s{font-size:12px;color:var(--mut);margin-top:2px}
+  .compare{display:grid;grid-template-columns:1fr;gap:0;border:1px solid var(--line);margin:16px 0}
+  .crow{display:grid;grid-template-columns:180px 1fr 150px;border-bottom:1px solid var(--line2)}
+  .crow:last-child{border-bottom:none}
+  .crow>div{padding:12px 16px;font-size:13.5px;font-family:-apple-system,"PingFang SC",sans-serif}
+  .crow .name{font-weight:700;border-right:1px solid var(--line2);background:var(--soft)}
+  .crow .name .sub{display:block;font-weight:400;color:var(--mut);font-size:12px;margin-top:2px}
+  .crow .desc{color:#3a3833}
+  .crow .desc .neg{color:var(--bad)}
+  .crow .desc .pos{color:var(--accent2)}
+  .crow .verdict{font-weight:700;text-align:center;align-self:center;border-left:1px solid var(--line2)}
+  .crow .verdict.win{color:var(--accent)}
+  .crow .verdict.lose{color:var(--bad)}
+  .crow .verdict.mid{color:var(--warn)}
+  .flow{margin:16px 0;border:1px solid var(--line);background:var(--card)}
+  .frow{display:grid;grid-template-columns:52px 200px 1fr;border-bottom:1px solid var(--line2)}
+  .frow:last-child{border-bottom:none}
+  .frow .fn{display:flex;align-items:center;justify-content:center;font-family:ui-monospace,Menlo,monospace;font-size:13px;color:var(--accent);font-weight:700;border-right:1px solid var(--line2)}
+  .frow .fs{padding:10px 14px;font-weight:600;font-size:13.5px;border-right:1px solid var(--line2);font-family:-apple-system,"PingFang SC",sans-serif;background:var(--soft)}
+  .frow .fd{padding:10px 16px;font-size:13px;color:#3a3833;font-family:-apple-system,"PingFang SC",sans-serif}
+  .frow .fd .hl{color:var(--accent2);font-weight:600}
+  .note{border:1px solid var(--line);border-left:3px solid var(--warn);background:var(--card);padding:14px 18px;margin:14px 0;font-size:14px}
+  .note .nt{font-weight:700;color:var(--warn);font-size:13px;letter-spacing:.08em;margin-bottom:4px;font-family:-apple-system,"PingFang SC",sans-serif}
+  .py{border:1px solid var(--line);background:var(--soft);padding:12px 16px;margin:12px 0;font-size:13.5px}
+  .py .pt2{font-weight:700;font-size:12px;color:var(--mut);letter-spacing:.1em;margin-bottom:6px;font-family:ui-monospace,Menlo,monospace}
+  ul{margin:8px 0 8px 20px}
+  li{margin:5px 0}
+  .foot{margin-top:44px;padding-top:14px;border-top:1px solid var(--line);color:var(--mut);font-size:12.5px;font-family:-apple-system,"PingFang SC",sans-serif;display:flex;justify-content:space-between}
+  @media(max-width:640px){.crow{grid-template-columns:120px 1fr}.crow .verdict{grid-column:2;border-left:none;border-top:1px solid var(--line2);padding:6px 16px}.frow{grid-template-columns:40px 1fr}.frow .fd{grid-column:2}}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<h1>检测框标签绘制方案 · 可行性评估</h1>
+<div class="meta">评估对象：《RK3588 检测框类别与置信度绘制开发方案》 · 对照工程：<b>rknn_pipeline v2.1.0</b>（Orange Pi 5 Plus / RK3588 · MPP 1.5.0 · librga 1.9.3） · 2026-11-27</div>
+
+<div class="verdict">
+  <div class="vt">结论：方案可行，但合成粒度要改 —— 10 个框是一次性全贴，不是一个框贴一次。</div>
+  <div class="vd">方案的字体工程（FreeType 字形缓存、预栅格化、有界格式化）全部照单采纳；方案假设「每个标签独立做一次 RGA blend + 异步批量提交 + fence 管理」，这套是为「没有整帧 overlay 层」的裸管线设计的。本项目 v2.0.0 起就有整帧 BGRA overlay 层（ov_），每帧只做 1 次 imblend——文字应该画进这一层，随框线一起混合。10 个框的额外 RGA 提交是 0 次，标签 buffer 池、fence 生命周期这些方案里最复杂的部分整体消失。</div>
+</div>
+
+<h2><span class="no">01</span>核心问题：10 个框，一个个贴还是一次贴</h2>
+
+<p class="lead">RGA blend 的成本大头不在硬件搬运（10 个小标签的像素量加起来不到 4 万像素，硬件微秒级），而在<b>每次提交的软件开销</b>：构建 job、ioctl 下发、同步等待。每帧 10 次 = 10 倍固定开销，还要为每个标签维护独立 dma buffer 和 fence。而本项目现有链路里，每帧本来就有一次「overlay 层 → 视频帧」的 SRC_OVER 混合——把文字画进 overlay 层，10 个标签和框线、骨架一起贴，边际成本只有 CPU 写几千个小像素（约 0.05–0.1ms）。</p>
+
+<div class="compare">
+  <div class="crow">
+    <div class="name">A · 每字符一次 blend<span class="sub">方案明确反对</span></div>
+    <div class="desc">10 框 × 约 12 字符 = <span class="neg">120 次 RGA 提交/帧</span>，约 3–6ms 纯软件开销，直接掉帧。任何场景都不该这么做。</div>
+    <div class="verdict lose">否决</div>
+  </div>
+  <div class="crow">
+    <div class="name">B · 每标签一次 blend<span class="sub">方案原文的写法</span></div>
+    <div class="desc">10 次提交 ≈ <span class="neg">0.3–0.5ms</span> 软件 + 10 个标签 dma buffer 池 + 异步 fence + 多帧在途隔离。技术上成立，但所有复杂度只为省一次 blend，<span class="neg">在本项目里是负优化</span>。</div>
+    <div class="verdict mid">不采纳</div>
+  </div>
+  <div class="crow">
+    <div class="name">C · 画进整帧 overlay 层<span class="sub">一次全贴</span></div>
+    <div class="desc">文字随框线画进 ov_，随既有 1 次 imblend 混合。CPU 画 10 个小标签 <span class="pos">+0.05~0.1ms</span>，RGA 提交 <span class="pos">+0 次</span>，buffer <span class="pos">+0 个</span>，无新增同步点。</div>
+    <div class="verdict win">采纳</div>
+  </div>
+</div>
+
+<div class="py">
+  <div class="pt2">PYTHON 类比</div>
+  方案 B 相当于 PIL 里每个框单独 <code>overlay.paste(label_img, pos)</code> 到视频帧上，贴 10 次；
+  方案 C 相当于先把 10 个 <code>ImageDraw.text()</code> 全画到一张 overlay 图层，最后 <code>frame.paste(overlay, (0,0))</code> 一次——图层已经存在，画字是顺手的事。
+</div>
+
+<p>方案 B 视觉上与 C 还有一处实质差异：B 的标签底色直接压在视频帧上，C 的标签底色先与框线同层再一起压（SRC_OVER 可结合，视觉等价）。真正决定性的是工程量：C 的改动收敛在 <code>rgba_draw.h</code> 加一个 <code>rgba_draw_labels()</code> 和一个字形缓存头文件，<code>rga_sink.h</code> 的四步链路一行不改。</p>
+
+<h2><span class="no">02</span>对照现有链路：方案每一条落在哪里</h2>
+
+<p>现有 <code>RgaSink::write()</code> 的四步链路（实测 60 帧均值：overlay 2.0ms / rga 8.5ms / cvt 2.1ms / enc 4.5ms）。文字绘制只进入第 1 步，其余全部不动：</p>
+
+<div class="flow">
+  <div class="frow">
+    <div class="fn">1</div>
+    <div class="fs">CPU 画 overlay（BGRA）</div>
+    <div class="fd">现在画 seg 小图 + det/pose 框线。<span class="hl">文字标签加在这里</span>：glyph 缓存混合进 ov_，小框降级规则也在这里。预计 2.0ms → 2.1ms</div>
+  </div>
+  <div class="frow">
+    <div class="fn">2</div>
+    <div class="fs">RGA: NV12 → BGRA</div>
+    <div class="fd">视频帧转 BGRA 到 out_（dma-buf）。不动</div>
+  </div>
+  <div class="frow">
+    <div class="fn">3</div>
+    <div class="fs">RGA: imblend SRC_OVER ×2</div>
+    <div class="fd">seg 放大层 + overlay 层各一次，同步模式。文字搭车，<span class="hl">不新增提交</span></div>
+  </div>
+  <div class="frow">
+    <div class="fn">4</div>
+    <div class="fs">RGA: BGRA → NV12 → 编码</div>
+    <div class="fd">pad 行填充后进 MPP 硬编 / RTSP。不动</div>
+  </div>
+</div>
+
+<div class="metrics">
+  <div>
+    <div class="k">每帧新增 RGA 提交</div>
+    <div class="v good">0 次</div>
+    <div class="s">方案 B 需 +10 次</div>
+  </div>
+  <div>
+    <div class="k">每帧新增 CPU 耗时</div>
+    <div class="v good">≈0.1 ms</div>
+    <div class="s">10 标签 glyph 混合（估）</div>
+  </div>
+  <div>
+    <div class="k">新增需要管理的 dma buffer</div>
+    <div class="v good">0 个</div>
+    <div class="s">方案 B 需标签池 + fence</div>
+  </div>
+  <div>
+    <div class="k">FreeType 初始化</div>
+    <div class="v info">1 次</div>
+    <div class="s">启动时建字形缓存</div>
+  </div>
+</div>
+
+<h2><span class="no">03</span>方案条目逐项评估</h2>
+
+<table>
+  <tr><th style="width:34%">方案条目</th><th>评估</th><th style="width:90px">判定</th></tr>
+  <tr><td>FreeType library/face 初始化一次，字形预栅格化缓存（A-Z a-z 0-9 . % - _ 空格）</td><td>完全采纳。板上 libfreetype-dev 2.11.1 <b>已安装</b>，DejaVuSans.ttf 在 <code>/usr/share/fonts/truetype/dejavu/</code>——环境零障碍，这与当初 live555 装不上完全不同</td><td><span class="tag yes">采纳</span></td></tr>
+  <tr><td>类别名字形序列缓存，运行时只追加置信度字符</td><td>采纳。标签分两段缓存：类别名整段预排版，置信度从数字 glyph 现拼</td><td><span class="tag yes">采纳</span></td></tr>
+  <tr><td>标签 RGBA 小图 + 每框一次 imblend + 异步批量提交 + fence</td><td><b>修订</b>：不建独立标签小图，直接画进 ov_ overlay 层；异步/fence/标签 buffer 池整体不需要（见 01 节）</td><td><span class="tag mod">修订</span></td></tr>
+  <tr><td>标签画在框内左上角，内边距 4px，放不下缩字号/隐藏，宽度不够裁类别名</td><td>采纳。首版降级规则建议从简：<code>框高 ≥ 字号+2×内边距</code> 才画，否则只画框；字号分档后续再加（obstacle 场景小框多，先保证不糊不放不下）</td><td><span class="tag yes">采纳</span></td></tr>
+  <tr><td>检测框坐标先裁剪到图像范围，标签矩形不得越界</td><td>采纳且<b>必须严格执行</b>：现有 <code>rgba_rect/rgba_line</code> 画线未做显式 clamp（推理输出坐标目前在界内所以没出事），但标签是<b>矩形填充</b>，越界就是内存越界写。画标签前对 box 和标签矩形双重 clamp</td><td><span class="tag yes">采纳</span></td></tr>
+  <tr><td>YUV 目标不能 blend，需在 RGB 域合成</td><td>本项目合成域本来就是 BGRA（out_），方案担心的 YUV blend 限制<b>天然不适用</b>——这正是 v2.0.0 选 BGRA 合成域的顺手之处</td><td><span class="tag yes">满足</span></td></tr>
+  <tr><td>预乘 alpha 需按 API 约定验证</td><td>已验证过：seg 调色板 alpha=225 非预乘 BGRA + <code>IM_ALPHA_BLEND_SRC_OVER</code> 一直在用，文字照同一写法（底色 a≈180、文字 a=255），无需额外验证轮</td><td><span class="tag yes">满足</span></td></tr>
+  <tr><td>置信度格式统一（0.93 或 93%，不混用）</td><td>采纳。建议 <code>0.93</code>（省 % 字符宽度，数字+点即可）</td><td><span class="tag yes">采纳</span></td></tr>
+  <tr><td>标签 buffer 按最大尺寸分档预分配、池化复用</td><td>随「每框一次 blend」一起<b>不需要</b>；格式化用栈上固定缓冲即可</td><td><span class="tag mod">不适用</span></td></tr>
+  <tr><td>多帧 pipeline 下标签源缓冲的 fence 隔离</td><td>同上，不适用——ov_ 是帧内单线程写、同步 blend，无在途生命周期问题</td><td><span class="tag mod">不适用</span></td></tr>
+  <tr><td>性能实测要求（分项统计 + P95，不信理论吞吐）</td><td>采纳。现有 monitor 已按 60 帧均值打 overlay/rga/cvt/enc 四项 EMA，标签耗时会自然体现在 overlay 项；再补「每帧标签数」计数即可对照</td><td><span class="tag yes">采纳</span></td></tr>
+  <tr><td>验收标准 5 条</td><td>采纳，另加一条：标签开启前后跑 1500 帧回归，RSS/fd 曲线与 v2.1.0 基线持平（防止字库初始化或缓存引入新的资源泄漏）</td><td><span class="tag yes">采纳</span></td></tr>
+</table>
+
+<h2><span class="no">04</span>方案没覆盖的两个真实缺口</h2>
+
+<div class="note">
+  <div class="nt">缺口 1 · 类别名表从哪来</div>
+  当前工程<b>只画框不写字，没有类别 id → 名字的映射表</b>（yolo26_post 里无类名常量）。det 模型是 yolo26n_obstacle_detection_truncated_i8，类别集合和 id 顺序要从模型元数据或训练配置确认后，硬编码进 <code>rgba_draw.h</code>（或 configs）。这是接入前的第一个前置项——id 顺序搞错，标签会张冠李戴。
+</div>
+
+<div class="note">
+  <div class="nt">缺口 2 · 小框占比决定了降级规则的实际体验</div>
+  obstacle 检测在 1080p 下小目标框高常见 &lt;30px，20px 字号 + 上下 8px 内边距放不下。如果实测小框占多数，「隐藏标签」会让功能看起来没生效。建议第一版就带上两档字号（20px / 14px），而不是方案建议的「先缩字号到最小值」单档——分档只是缓存里多一组 glyph，成本为零。
+</div>
+
+<h2><span class="no">05</span>落地改动清单</h2>
+
+<table>
+  <tr><th style="width:38%">文件</th><th>改动</th></tr>
+  <tr><td><code>src/sink/text_cache.h</code>（新增）</td><td>FreeType 初始化 + glyph 缓存（按码点查 bitmap/advance）+ 测宽 + 往 RgbaView 混合一段文字（底色填充 + coverage 混字）。~200 行</td></tr>
+  <tr><td><code>src/sink/rgba_draw.h</code></td><td><code>rgba_draw_labels(im, dets, cache)</code>：clamp 框坐标 → 判定放得下 → 框内左上角画「类别名 0.93」。另给 <code>rgba_rect</code> 补 clamp（顺手的加固）</td></tr>
+  <tr><td><code>src/sink/rga_sink.h</code></td><td>write() 第 1 步里、画完框线后调 <code>rgba_draw_labels</code>；持有一个 TextCache 实例。四步链路与 blend 不动</td></tr>
+  <tr><td><code>CMakeLists.txt</code></td><td>链接 <code>freetype</code>（板上 dev 包已在）</td></tr>
+  <tr><td><code>configs/pipeline.yaml</code></td><td><code>label: {enable, font_size, min_size, alpha_bg}</code> 开关，方便 A/B 实测</td></tr>
+</table>
+
+<p>预期性能：1080p、10 框、20px 字号下，overlay 项 2.0ms → 约 2.1ms，rga/cvt/enc 不变，整帧代价 &lt;1%。验收跑法与 v2.1.0 泄漏复测相同（1500 帧 + RSS/fd 曲线），外加截图人眼核对小框/贴边框/高密度三类场景。</p>
+
+<h2><span class="no">06</span>风险与结论</h2>
+
+<p>方案本身工程质量不错：字形缓存、有界格式化、禁循环开字体、验收要实测，都是对的。它唯一没料到的是目标工程已有整帧 overlay 合成层——于是「每标签一次 RGA blend + 异步 fence + buffer 池」这套重量级设计失去了必要性。按 01 节修订后，本方案在本项目里是一个<b>低风险、小改动（约 250 行新代码 + 一处调用）、零新增资源管理负担</b>的增强。两个前置项先做：确认 det 类别 id 表；准备 1080p 实拍小框占比数据来定字号档位。确认后可直接开工。</p>
+
+<div class="foot">
+  <span>rknn_pipeline · Orange Pi 5 Plus · librga 1.9.3 · FreeType 2.11.1</span>
+  <span>2026-11-27</span>
+</div>
+
+</div>
+</body>
+</html>

@@ -15,6 +15,7 @@
 #include <linux/dma-buf.h>
 #include <linux/dma-heap.h>
 #include <map>
+#include <memory>
 #include <string>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -27,6 +28,7 @@
 #include "../aggregator/aggregator.h"
 #include "../source/mpp_decoder.h"
 #include "rgba_draw.h"
+#include "text_cache.h"
 #include "mpp_encoder.h"
 #include "rtsp_pusher.h"
 
@@ -141,6 +143,18 @@ class RgaSink {
       out_.sync(false);
     }
     LOGI("[rga_sink] RGA 合成链路 OK: %dx%d NV12->BGRA + blend\n", w_, h_);
+    // 标签字库:setup 成功后再初始化;失败只关标签,不挡管线
+    if (label_en_) {
+      tc_ = std::make_unique<TextCache>();
+      tc_->set_alpha_bg(lb_alpha_);
+      if (tc_->init("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", lb_big_, lb_small_)) {
+        LOGI("[rga_sink] 标签开启: %dpx/%dpx 底色a=%d\n", lb_big_, lb_small_, lb_alpha_);
+      } else {
+        LOGI("[rga_sink] 字体初始化失败,标签关闭\n");
+        tc_.reset();
+        label_en_ = false;
+      }
+    }
     return true;
   }
 
@@ -209,8 +223,10 @@ class RgaSink {
       memset(ov_.data(), 0, ov_.size());
       RgbaView view{ov_.data(), w_, h_, w_};
       for (auto& kv : j.by_model) {
-        if (kv.second.kind != ModelKind::Segmentation)
+        if (kv.second.kind != ModelKind::Segmentation) {
           rgba_draw_dets(view, kv.second.data.dets, 0.25f);
+          if (label_en_ && tc_) rgba_draw_labels(view, kv.second.data.dets, *tc_);
+        }
       }
     }
     const int64_t t1 = now_ns();
@@ -318,6 +334,15 @@ class RgaSink {
   uint64_t frames() const { return frames_; }
   uint64_t fails() const { return fail_; }
 
+  // 标签开关(setup 前/后均可调;setup 时才真正初始化字库)
+  void enable_labels(bool en, int size_big, int size_small, int alpha_bg) {
+    label_en_ = en;
+    lb_big_ = size_big;
+    lb_small_ = size_small;
+    lb_alpha_ = alpha_bg;
+    if (!en) { tc_.reset(); }
+  }
+
  private:
   static bool OK(IM_STATUS s) { return s == IM_STATUS_NOERROR || s == IM_STATUS_SUCCESS; }
 
@@ -417,6 +442,10 @@ class RgaSink {
   rga_buffer_handle_t ov_small_handle_ = 0;
   int smw_ = 0, smh_ = 0;
   std::map<int, rga_buffer_handle_t> src_handles_;
+  // 检测框标签(类别名+置信度,画进 ov_ 随框线一次 blend)
+  bool label_en_ = false;
+  int lb_big_ = 20, lb_small_ = 14, lb_alpha_ = 180;
+  std::unique_ptr<TextCache> tc_;
   uint64_t frames_ = 0, fail_ = 0;
   double ov_ms_ = 0, rga_ms_ = 0, cvt_ms_ = 0, io_ms_ = 0;
 };

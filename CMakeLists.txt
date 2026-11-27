@@ -62,10 +62,11 @@ target_include_directories(run_pipeline PRIVATE
   src src/core src/source src/preprocess src/infer src/models
   src/postprocess src/sink src/utils src/monitor src/dispatcher
   src/scheduler src/aggregator
-  ${RKNN_INCLUDE_DIR} ${MPP_INCLUDE_DIR} ${RGA_INCLUDE_DIR} ${FFMPEG_INCLUDE_DIRS})
+  ${RKNN_INCLUDE_DIR} ${MPP_INCLUDE_DIR} ${RGA_INCLUDE_DIR} ${FFMPEG_INCLUDE_DIRS}
+  /usr/include/freetype2)
 target_link_directories(run_pipeline PRIVATE ${FFMPEG_LIBRARY_DIRS})
 target_link_libraries(run_pipeline PRIVATE
-  ${RKNN_LIB} ${MPP_LIB} ${RGA_LIB} ${FFMPEG_LIBRARIES} pthread)
+  ${RKNN_LIB} ${MPP_LIB} ${RGA_LIB} ${FFMPEG_LIBRARIES} pthread freetype)
 if(HAVE_MPP_SYNC)
   target_compile_definitions(run_pipeline PRIVATE HAVE_MPP_SYNC=1)
 endif()

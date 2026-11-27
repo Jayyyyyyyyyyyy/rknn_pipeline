@@ -34,6 +34,12 @@ bool Pipeline::load_yaml(const std::string& path, std::string* err) {
       cfg_.monitor_jsonl = ex->str("jsonl", "");
     }
   }
+  if (auto m = root->get("label")) {
+    cfg_.label_enable = m->bool_("enable", cfg_.label_enable);
+    cfg_.label_size = m->int_("size", cfg_.label_size);
+    cfg_.label_size_small = m->int_("size_small", cfg_.label_size_small);
+    cfg_.label_alpha = m->int_("alpha", cfg_.label_alpha);
+  }
   if (auto list = root->get("models")) {
     cfg_.models.clear();
     uint32_t id = 0;
@@ -148,6 +154,8 @@ bool Pipeline::setup(std::string* err) {
 }
 
 void Pipeline::start() {
+  rga_sink_.enable_labels(cfg_.label_enable, cfg_.label_size, cfg_.label_size_small,
+                          cfg_.label_alpha);
   running_ = true;
   mon_.enable_sigsegv();
   mon_.start();

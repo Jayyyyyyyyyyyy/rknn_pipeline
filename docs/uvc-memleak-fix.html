@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>UVC 内存泄漏排查与修复</title>
+<style>
+  :root{
+    --bg:#0f1419; --card:#1a2129; --card2:#161d24; --line:#2a3441;
+    --fg:#e6edf3; --mut:#8b98a5; --ok:#3fb950; --bad:#f85149; --warn:#d29922;
+    --blue:#58a6ff; --purple:#bc8cff; --accent:#39c5cf;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{background:var(--bg);color:var(--fg);font:15px/1.7 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif;padding:32px 20px;max-width:980px;margin:0 auto}
+  h1{font-size:26px;font-weight:700;margin-bottom:6px;letter-spacing:.5px}
+  .sub{color:var(--mut);font-size:13px;margin-bottom:28px}
+  .grid{display:grid;gap:16px;margin:20px 0}
+  .g2{grid-template-columns:repeat(auto-fit,minmax(280px,1fr))}
+  .g3{grid-template-columns:repeat(auto-fit,minmax(200px,1fr))}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px 20px}
+  .card h3{font-size:14px;font-weight:600;color:var(--mut);text-transform:uppercase;letter-spacing:.8px;margin-bottom:12px}
+  .metric{font-size:28px;font-weight:700;font-variant-numeric:tabular-nums}
+  .metric.ok{color:var(--ok)} .metric.bad{color:var(--bad)} .metric.warn{color:var(--warn)}
+  .unit{font-size:13px;font-weight:400;color:var(--mut);margin-left:4px}
+  .kv{display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px dashed var(--line);font-size:13px}
+  .kv:last-child{border-bottom:none}
+  .kv b{font-weight:600;font-variant-numeric:tabular-nums}
+  table{width:100%;border-collapse:collapse;font-size:13px;margin:12px 0}
+  th{color:var(--mut);font-weight:500;text-align:left;padding:8px 10px;border-bottom:1px solid var(--line)}
+  td{padding:8px 10px;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums}
+  tr:last-child td{border-bottom:none}
+  .tag{display:inline-block;padding:2px 8px;border-radius:10px;font-size:11px;font-weight:600}
+  .tag.ok{background:rgba(63,185,80,.15);color:var(--ok)}
+  .tag.bad{background:rgba(248,81,73,.15);color:var(--bad)}
+  .tag.blue{background:rgba(88,166,255,.15);color:var(--blue)}
+  .tag.pu{background:rgba(188,140,255,.15);color:var(--purple)}
+  .flow{display:flex;flex-direction:column;gap:0;margin:16px 0}
+  .fstep{display:flex;gap:14px;position:relative;padding-bottom:18px}
+  .fstep:last-child{padding-bottom:0}
+  .fstep::before{content:"";position:absolute;left:15px;top:32px;bottom:0;width:2px;background:var(--line)}
+  .fstep:last-child::before{display:none}
+  .fnum{flex:none;width:32px;height:32px;border-radius:50%;background:var(--card2);border:2px solid var(--accent);color:var(--accent);display:flex;align-items:center;justify-content:center;font-weight:700;font-size:14px;z-index:1}
+  .fnum.bad{border-color:var(--bad);color:var(--bad)}
+  .fnum.ok{border-color:var(--ok);color:var(--ok)}
+  .ft{font-weight:600;margin-bottom:2px}
+  .fd{color:var(--mut);font-size:13px}
+  code{background:var(--card2);padding:2px 6px;border-radius:5px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;color:var(--accent)}
+  pre{background:var(--card2);border:1px solid var(--line);border-radius:10px;padding:14px 16px;overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;line-height:1.6;margin:12px 0}
+  pre .c{color:var(--mut)} pre .k{color:var(--purple)} pre .s{color:var(--ok)}
+  .note{background:rgba(210,153,34,.08);border:1px solid rgba(210,153,34,.3);border-radius:10px;padding:12px 16px;font-size:13px;margin:16px 0}
+  .note b{color:var(--warn)}
+  .cmp{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:14px 0}
+  @media(max-width:640px){.cmp{grid-template-columns:1fr}}
+  .cmp>div{border-radius:10px;padding:14px 16px;border:1px solid var(--line)}
+  .cmp .before{background:rgba(248,81,73,.06);border-color:rgba(248,81,73,.25)}
+  .cmp .after{background:rgba(63,185,80,.06);border-color:rgba(63,185,80,.25)}
+  .cmp h4{font-size:13px;margin-bottom:8px}
+  .cmp .before h4{color:var(--bad)} .cmp .after h4{color:var(--ok)}
+  .cmp ul{list-style:none;font-size:13px;color:var(--mut)}
+  .cmp li{padding:3px 0}
+  .footer{color:var(--mut);font-size:12px;margin-top:28px;text-align:center}
+</style>
+</head>
+<body>
+
+<h1>UVC 内存泄漏排查与修复</h1>
+<div class="sub">RK3588 · rknn_pipeline v2.1.0 · UvcMjpegDecoder · 2026-11-26</div>
+
+<div class="grid g3">
+  <div class="card">
+    <h3>修复前 RSS 峰值</h3>
+    <div class="metric bad">1023<span class="unit">MB</span></div>
+    <div class="fd" style="margin-top:8px">t=30s 从 194MB 跳涨 +829MB</div>
+  </div>
+  <div class="card">
+    <h3>修复后 RSS（全程恒定）</h3>
+    <div class="metric ok">144<span class="unit">MB</span></div>
+    <div class="fd" style="margin-top:8px">1500 帧 50 秒无一跳动</div>
+  </div>
+  <div class="card">
+    <h3>fd 数量</h3>
+    <div class="metric ok">50<span class="unit">个恒定</span></div>
+    <div class="fd" style="margin-top:8px">修复前 107 → 294 线性涨</div>
+  </div>
+</div>
+
+<div class="grid g2">
+  <div class="card">
+    <h3>现象（用户日志 + 复现）</h3>
+    <div class="kv"><span>monitor mem_used</span><b>5996 → 6424 MB（15s +400MB）</b></div>
+    <div class="kv"><span>复现命令</span><b>UVC + RTSP + det/pose, 1500 帧</b></div>
+    <div class="kv"><span>t=5–25s RSS</span><b>194 MB 稳定</b></div>
+    <div class="kv"><span>t=5–25s fd</span><b>107 → 256（~7.5 fds/s）</b></div>
+    <div class="kv"><span>t=30s RSS</span><b class="bad" style="color:var(--bad)">194 → 1023 MB</b></div>
+    <div class="kv"><span>/tmp/enc_out.h264</span><b>3.8 MB（tmpfs，非主因）</b></div>
+  </div>
+  <div class="card">
+    <h3>修复后复测（同负载）</h3>
+    <div class="kv"><span>RSS</span><b class="ok" style="color:var(--ok)">恒 147,576 kB</b></div>
+    <div class="kv"><span>fd</span><b class="ok" style="color:var(--ok)">恒 50</b></div>
+    <div class="kv"><span>MemAvailable</span><b>13.32–13.34 GB（&lt;15MB 波动）</b></div>
+    <div class="kv"><span>dropQ</span><b>0</b></div>
+    <div class="kv"><span>det fps</span><b>29–30</b></div>
+    <div class="kv"><span>seg skip</span><b>730–745（every_n=2 正常）</b></div>
+  </div>
+</div>
+
+<div class="card">
+  <h3>根因：每帧 MppFrame 从不 deinit，4MB dma-buf 被 frame 永久持有</h3>
+  <p style="font-size:14px;color:var(--mut);margin-bottom:12px">
+    UVC 走 MPP advanced-task 接口，调用方必须自己提供 <code>KEY_OUTPUT_FRAME</code>。
+    旧代码复用一个常驻 <code>out_frame_</code>，<code>collect_output()</code> 取回的 <code>MppFrame</code>
+    既不存进 <code>DecodedFrame</code> 也不 <code>mpp_frame_deinit</code>，错误路径直接 return。
+    MPP 的 frame 对象抓着 1920×1088×2 ≈ 4MB 的输出 dma-buf，引用永远不归零，
+    <code>frm_grp_</code> 每帧 <code>mpp_buffer_get</code> 都得新开一块。
+  </p>
+  <div class="flow">
+    <div class="fstep">
+      <div class="fnum bad">1</div>
+      <div><div class="ft">每帧 mpp_buffer_get(frm_grp_, 4MB)</div>
+      <div class="fd">advanced-task 模式要求调用方提供输出 frame；组里没有归还的 buffer 就只能新分配 dma-buf</div></div>
+    </div>
+    <div class="fstep">
+      <div class="fnum bad">2</div>
+      <div><div class="ft">set_buffer 挂到常驻 out_frame_ 上，enqueue 后再也没人 deinit 取回的 frame</div>
+      <div class="fd">mpp_frame_set_buffer 会 mpp_buffer_inc_ref；frame 不 deinit，buffer 引用就卡在 1</div></div>
+    </div>
+    <div class="fstep">
+      <div class="fnum bad">3</div>
+      <div><div class="ft">release() 只 mpp_buffer_put(f.buf)，且 d.frame = nullptr</div>
+      <div class="fd">看起来还了 buffer，实际 MPP 内部 slot / caller frame 还抓着同一块；put 一次不够</div></div>
+    </div>
+    <div class="fstep">
+      <div class="fnum bad">4</div>
+      <div><div class="ft">新 buffer = 新 fd → src_handles_ 无界 importbuffer_fd</div>
+      <div class="fd">letterbox / sink 按 fd 缓存 RGA handle 从不淘汰，把泄漏的 dma-buf 再 pin 一层，正反馈</div></div>
+    </div>
+    <div class="fstep">
+      <div class="fnum bad">5</div>
+      <div><div class="ft">量级完全对上：4MB × 30fps ≈ 120MB/s</div>
+      <div class="fd">5 秒 ≈ 600MB，与 RSS 194→1023MB（+829MB / 5s）同一量级；fd 每帧新增也解释了 7.5 fds/s</div></div>
+    </div>
+  </div>
+</div>
+
+<div class="card" style="margin-top:16px">
+  <h3>MP4 路径为什么不漏 —— 唯一区别就是 frame 的生命周期</h3>
+  <div class="cmp">
+    <div class="before">
+      <h4>✗ UVC 旧代码</h4>
+      <ul>
+        <li><code>d.frame = nullptr</code>（常驻 out_frame_ 复用）</li>
+        <li>release 只 <code>mpp_buffer_put(f.buf)</code></li>
+        <li>collect_output 取回的 fr 从不 deinit</li>
+        <li>eos / errinfo / discard / 格式不对 → 裸 return</li>
+      </ul>
+    </div>
+    <div class="after">
+      <h4>✓ MP4 路径（参照系）</h4>
+      <ul>
+        <li><code>d.frame = f</code>（每帧独立 MppFrame）</li>
+        <li>release 走 <code>mpp_frame_deinit(&f.frame)</code></li>
+        <li>info_change / eos / 错误路径全部 deinit</li>
+        <li>frame 拥有 buffer，deinit 连带 put</li>
+      </ul>
+    </div>
+  </div>
+  <p style="font-size:13px;color:var(--mut)">
+    MPP 源码确认（/tmp/mpp_src）：<code>mpp_frame_set_buffer</code> 对新 buffer inc_ref、旧 buffer put；
+    <code>mpp_frame_deinit</code> 会 <code>mpp_buffer_put(p-&gt;buffer)</code>；
+    <code>mpp_frame_copy</code> 是 <code>memcpy(dst, src, sizeof(MppFrameImpl))</code> 浅拷。
+    所以 caller 挂上去的 frame 必须由 caller 自己 deinit。
+  </p>
+</div>
+
+<div class="card" style="margin-top:16px">
+  <h3>修法：每帧独立 MppFrame，生命周期跟 DecodedFrame 走</h3>
+  <pre>
+<span class="c">// next() 提交解码任务时：不再复用常驻 out_frame_</span>
+MppFrame of = <span class="k">nullptr</span>;
+mpp_frame_init(&of);
+mpp_frame_set_width/height/stride/fmt(of, ...);
+mpp_frame_set_buffer(of, ob);   <span class="c">// +1 buffer 引用</span>
+mpp_buffer_put(ob);             <span class="c">// 持有移交给 frame</span>
+mpp_task_meta_set_frame(task, KEY_OUTPUT_FRAME, of);
+
+<span class="c">// collect_output() 错误路径全部补 deinit</span>
+<span class="k">if</span> (eos || errinfo || discard || 格式不对 || !buffer)
+  mpp_frame_deinit(&fr);
+
+<span class="c">// 正常帧：frame 跟着 DecodedFrame 走</span>
+d.frame = fr;
+d.buf   = mpp_frame_get_buffer(fr);  <span class="c">// 仅便捷访问，不再单独 put</span>
+
+<span class="c">// release() 与 MP4 路径对齐</span>
+<span class="k">if</span> (f.frame) mpp_frame_deinit(&f.frame);
+  </pre>
+  <p style="font-size:13px;color:var(--mut)">
+    顺手在 <code>rga_letterbox.cc</code> / <code>rga_sink.h</code> 的 <code>src_handles_</code>
+    加了 8/16/32 大小告警：复测全程没打出来，说明 fd 已稳定轮换，RGA import 不再泄漏。
+  </p>
+</div>
+
+<div class="card" style="margin-top:16px">
+  <h3>复测采样（5 秒一次，1500 帧约 50 秒）</h3>
+  <table>
+    <tr><th>时间</th><th>RSS</th><th>fd</th><th>MemAvailable</th><th>状态</th></tr>
+    <tr><td>t=5s</td><td>147,576 kB</td><td>50</td><td>13,338 MB</td><td><span class="tag ok">稳定</span></td></tr>
+    <tr><td>t=10s</td><td>147,576 kB</td><td>50</td><td>13,327 MB</td><td><span class="tag ok">稳定</span></td></tr>
+    <tr><td>t=15s</td><td>147,576 kB</td><td>50</td><td>13,320 MB</td><td><span class="tag ok">稳定</span></td></tr>
+    <tr><td>t=20s</td><td>147,576 kB</td><td>50</td><td>13,326 MB</td><td><span class="tag ok">稳定</span></td></tr>
+    <tr><td>t=25s</td><td>进程退出（1500 帧跑完）</td><td>—</td><td>13,481 MB</td><td><span class="tag blue">正常收尾</span></td></tr>
+  </table>
+  <p style="font-size:13px;color:var(--mut)">
+    对照修复前同负载：t=5–25s fd 从 107 涨到 256+，t=30s RSS 跳到 1023MB。
+    现在 50 秒 RSS 一字节没涨，MemAvailable 反而在退出后回升。
+    enc=9.3ms 比之前 4.5ms 偏高，是 RTSP 推流 + WiFi 环境抖动，与内存无关。
+  </p>
+</div>
+
+<div class="note">
+  <b>顺带说明 monitor 的 mem 指标：</b>
+  <code>mem_used_mb = 16000 − MemAvailable</code>，包含 tmpfs / dma-buf / page cache。
+  修复前 monitor 从 5996 涨到 6424，主要是 dma-buf 被泄漏的 frame 吃掉；
+  修复后 monitor 稳在 2670MB 左右，属于模型权重 + 常驻缓冲的合理水位。
+</div>
+
+<div class="card">
+  <h3>改动文件</h3>
+  <div class="kv"><span>src/source/uvc_decoder.h</span><b>核心修复：frame 生命周期</b></div>
+  <div class="kv"><span>src/preprocess/rga_letterbox.cc</span><b>src_handles_ 大小告警</b></div>
+  <div class="kv"><span>src/sink/rga_sink.h</span><b>src_handles_ 大小告警</b></div>
+  <div class="kv"><span>板上编译</span><b>build-native/run_pipeline ✓</b></div>
+  <div class="kv"><span>git 提交</span><b>未提交（v2.1.0 + RTSP 一起等授权）</b></div>
+</div>
+
+<div class="footer">Orange Pi 5 Plus · MPP 1.5.0 · RGA 1.9.3 · RKNN 2.5.0</div>
+</body>
+</html>

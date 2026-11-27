@@ -46,6 +46,9 @@ struct PipelineConfig {
   // UVC 摄像头(video 为 /dev/video* 时生效;0 = 默认 1920x1080@30)
   int cam_w = 0, cam_h = 0, cam_fps = 0;
   volatile int* ext_stop = nullptr;  // SIGINT/SIGTERM 停止标志(Ctrl-C 优雅收尾)
+  // 检测框标签(类别名+置信度,画进 overlay 层随框线一次 blend)
+  bool label_enable = true;
+  int label_size = 20, label_size_small = 14, label_alpha = 180;
   std::vector<ModelConfig> models;
 };
 
