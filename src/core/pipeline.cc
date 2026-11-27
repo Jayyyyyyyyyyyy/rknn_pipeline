@@ -40,6 +40,20 @@ bool Pipeline::load_yaml(const std::string& path, std::string* err) {
     cfg_.label_size_small = m->int_("size_small", cfg_.label_size_small);
     cfg_.label_alpha = m->int_("alpha", cfg_.label_alpha);
   }
+  if (auto m = root->get("track")) {
+    cfg_.track_enable = m->bool_("enable", cfg_.track_enable);
+    cfg_.track.high = m->float_("high", cfg_.track.high);
+    cfg_.track.low = m->float_("low", cfg_.track.low);
+    cfg_.track.new_track = m->float_("new", cfg_.track.new_track);
+    cfg_.track.confirm_score = m->float_("confirm", cfg_.track.confirm_score);
+    cfg_.track.match1 = m->float_("match", cfg_.track.match1);
+    cfg_.track.match_unconf = m->float_("match_unconf", cfg_.track.match_unconf);
+    cfg_.track.match2 = m->float_("match2", cfg_.track.match2);
+    cfg_.track.fps = m->float_("fps", cfg_.track.fps);
+    cfg_.track.max_lost_s = m->float_("max_lost_s", cfg_.track.max_lost_s);
+    cfg_.track.min_area = m->float_("min_area", cfg_.track.min_area);
+    cfg_.track.class_gate = m->bool_("class_gate", cfg_.track.class_gate);
+  }
   if (auto list = root->get("models")) {
     cfg_.models.clear();
     uint32_t id = 0;
@@ -139,7 +153,14 @@ bool Pipeline::setup(std::string* err) {
   rga_.npu_q_ = &q_npu_;
   rga_.start(subs_, sessions_, q_npu_, cfg_.rga_threads, cfg_.cpu_a76);
   npu_.start(sessions_, q_npu_, q_post_, cfg_.npu_workers, cfg_.cpu_a76);
-  post_.start(sessions_, q_post_, agg_, cfg_.post_threads, cfg_.cpu_a76);
+  post_.start(sessions_, q_post_, agg_, cfg_.track_enable ? &q_track_ : nullptr,
+              cfg_.post_threads, cfg_.cpu_a76);
+  if (cfg_.track_enable) {
+    track_th_ = std::thread([this] { track_loop(); });
+    LOGI("[track] ByteTrack 开启: high=%.2f low=%.2f new=%.2f match=%.2f max_lost=%.1fs\n",
+         cfg_.track.high, cfg_.track.low, cfg_.track.new_track, cfg_.track.match1,
+         cfg_.track.max_lost_s);
+  }
 
   std::vector<std::string> names;
   for (auto& s : sessions_) names.push_back(s->cfg.name);
@@ -238,8 +259,89 @@ void Pipeline::decode_loop() {
   rga_.stop();
   npu_.stop();
   post_.stop();
+  if (track_th_.joinable()) {
+    q_track_.stop();
+    track_th_.join();
+  }
   running_ = false;
-  LOGI("[summary] frames=%ld npu_q=%zu post_q=%zu\n", sent, q_npu_.size(), q_post_.size());
+  LOGI("[summary] frames=%ld npu_q=%zu post_q=%zu track_q=%zu\n", sent,
+       q_npu_.size(), q_post_.size(), q_track_.size());
+}
+
+// tracker 单写者线程:按 (model) 维护独立 ByteTracker。
+// Post 并发完成可能乱序,但实测竞争窗口 <1ms:递增到达即处理,
+// 乱序/迟到帧直接丢弃计数(tracker 的 dt 用实际帧差,跳帧鲁棒)。
+// 不缓存重排 —— 跳帧模型的 frame_seq 是稀疏序列(every_n),
+// "exp+1 连续推进"式重排会把结果永久卡死在缓存里(已踩坑)。
+void Pipeline::track_loop() {
+  ThreadPool::pin_cpu(cfg_.cpu_a55[1]);
+  std::map<std::string, std::unique_ptr<track::ByteTracker>> trs;
+  std::map<std::string, long> last_seq;
+  uint64_t n_late = 0, n_push = 0;
+  uint64_t upd_us = 0, upd_n = 0;  // 窗口内单帧 tracker update 耗时累计
+  long last_log_push = 0;
+  auto t_log = now_ns();
+  while (running_.load()) {
+    Result r;
+    if (!q_track_.pop(r)) break;
+    const std::string key = r.model_name;
+    // 只跟踪纯检测框(pose 的 Det nk>0 不渲染 tid,不耗 KM);pose/seg 帧
+    // 直接透传聚合器 —— 不能丢,否则 sink 拿不到 pose/seg 结果(曾回归)
+    size_t n_box = 0;
+    for (auto& d : r.data.dets)
+      if (d.nk == 0) ++n_box;
+    if (n_box == 0) {
+      agg_.push(std::move(r));
+      continue;
+    }
+    auto& tr = trs[key];
+    if (!tr) tr = std::make_unique<track::ByteTracker>(cfg_.track, key.c_str());
+    long& last = last_seq[key];
+    if (r.frame_seq <= last) {
+      ++n_late;  // 迟到/乱序:丢弃,不回滚 tracker 状态
+      continue;
+    }
+    last = r.frame_seq;
+    const auto t0 = now_ns();
+    if (n_box != r.data.dets.size()) {
+      // pose 混合帧:抽出纯检测框跟踪,再把 tid 写回原 det
+      std::vector<Det> boxes;
+      boxes.reserve(n_box);
+      for (auto& d : r.data.dets)
+        if (d.nk == 0) boxes.push_back(d);
+      tr->update(boxes, r.frame_seq);
+      size_t k = 0;
+      for (auto& d : r.data.dets)
+        if (d.nk == 0) d.tid = boxes[k++].tid;
+    } else {
+      tr->update(r.data.dets, r.frame_seq);  // 纯 det 帧:原地跟踪,免拷贝
+    }
+    upd_us += (uint64_t)((now_ns() - t0) / 1000);
+    ++upd_n;
+    agg_.push(std::move(r));
+    ++n_push;
+    // 每 5s 打一次跟踪统计(fps 按实际窗口时长;trk/lost/upd 验证 KM 规模与耗时)
+    if (now_ns() - t_log > 5000000000LL) {
+      const double el = (double)(now_ns() - t_log) / 1e9;
+      size_t ntrk = 0, nlost = 0;
+      std::string per;
+      for (auto& kv : trs) {
+        ntrk += kv.second->total_tracks();
+        nlost += kv.second->lost_tracks();
+        char b[72];
+        std::snprintf(b, sizeof b, " %s{live=%zu,ids=%d}", kv.first.c_str(),
+                      kv.second->live_tracks(), kv.second->total_ids());
+        per += b;
+      }
+      const double upd_ms = upd_n ? (double)upd_us / (double)upd_n / 1000.0 : 0.0;
+      LOGI("[track] fps=%.1f%s trk=%zu lost=%zu late=%llu q=%zu upd=%.3fms\n",
+           (double)(n_push - last_log_push) / el, per.c_str(), ntrk, nlost,
+           (unsigned long long)n_late, q_track_.size(), upd_ms);
+      last_log_push = n_push;
+      t_log = now_ns();
+      upd_us = upd_n = 0;
+    }
+  }
 }
 
 void Pipeline::stop() {
@@ -248,6 +350,10 @@ void Pipeline::stop() {
   rga_.stop();
   npu_.stop();
   post_.stop();
+  if (track_th_.joinable()) {
+    q_track_.stop();
+    track_th_.join();
+  }
   mon_.stop();
   if (decode_th_.joinable()) decode_th_.join();
 }

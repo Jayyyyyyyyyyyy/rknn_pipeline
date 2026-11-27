@@ -38,6 +38,9 @@ class Aggregator {
   void push(Result&& r) {
     std::lock_guard<std::mutex> lk(mu_);
     if (mode_ == LATEST) {
+      // 拒旧:Post 并发完成可能乱序,旧 frame_seq 不得覆盖新结果
+      auto it = latest_.find(r.model_name);
+      if (it != latest_.end() && r.frame_seq < it->second.frame_seq) return;
       latest_[r.model_name] = std::move(r);
       cv_.notify_all();
       return;

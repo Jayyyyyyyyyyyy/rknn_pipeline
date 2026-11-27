@@ -5,7 +5,8 @@ MP4 或 UVC 摄像头 → MPP 硬解(NV12 dma-buf)→ FrameDispatcher → RGA le
 
 ## 版本
 
-- **v2.1.0** — 新增 UVC 摄像头源(MJPG 采集 + MPP MJPEG 硬解);CLI `--video`/`--out` 优先于 yaml。
+- **v2.2.0** — ByteTrack 多目标跟踪(Post 后单写者 stage,检测框分配 track_id);双段式标签(左上 `类别 置信度%` 白字 + 右下 `#id` 黄字);匹配器/Kalman 三处数学修复(详见 commit)。
+- **v2.1.1** — 检测框标签(类别名+置信度,FreeType 字形缓存画进 overlay 层)。
 - **v2.0.0** — RGA-only 零拷贝管线:MPP 硬编替代 x264(370ms/帧 → 4.7ms/帧);输入帧 dma-buf 零拷贝导入;seg 调色板小图 + RGA 放大(overlay 29ms → 1.4ms);修复 NV12 pad 行绿条;**删除 CPU sink 与 --rga-overlay 开关(BREAKING)**;修复 yaml max_frames 覆盖 CLI。
 - **v1.0.0** — 多模型并行流水线首个可用版本(det/pose/seg,RCAN 兼容基线)。
 
@@ -23,6 +24,7 @@ src/
   models/     ModelSession(run + 输出快照)
   scheduler/  RGA / NPU / Post 执行器
   postprocess/yolo26_post / seg_post(复用 M0,含 NEON argmax)
+  track/      ByteTrack 跟踪(每模型一个 tracker,单写者线程)
   aggregator/ LATEST / WINDOW
   sink/       RGA 合成(小图 mask 放大 + blend) + MPP 硬编 → ffmpeg 封装
   monitor/    TraceRecord / SPSC ring / Monitor 线程
@@ -95,6 +97,30 @@ ffplay rtsp://192.168.0.9:8554/live
 代码:`src/sink/rtsp_pusher.h`(C++ 封装,对齐 pusher 接口语义:
 extradata 塞 SPS/PPS、Annex-B NAL 判 IDR 打 KEY 标志、TCP interleaved 不花屏、
 写失败不阻塞主管线)。码流来自同一个 MppEncoder,推流不额外编码。
+
+## ByteTrack 多目标跟踪
+
+Post 之后、Aggregator 之前的单写者 stage(`src/core/pipeline.cc` 的 `track_loop`):
+每个模型独立一个 tracker,只跟踪纯检测框(pose 关键点框不进跟踪);pose/seg 帧直接透传聚合器。
+迟到/乱序帧丢弃不回滚(重排缓冲已踩坑:every_n 模型的稀疏 seq 会把 exp+1 式缓存永久卡死)。
+
+```yaml
+track:
+  enable: true
+  high: 0.5        # 高分门槛(第一轮匹配)
+  low: 0.1         # 低分门槛(低于丢弃,low~high 只用于恢复)
+  new: 0.6         # 新建轨迹门槛
+  confirm: 0.8     # 直通确认(量化分数 yo-yo 防闪断重建)
+  match: 0.8       # 第一轮 IoU 距离阈值
+  match2: 0.5      # 第二轮低分恢复阈值
+  fps: 30          # 源帧率(lost 生命周期换算)
+  max_lost_s: 1.0  # lost 保留秒数(超过删除,id 永不复用)
+  min_area: 100    # 最小框面积
+  class_gate: true # 类别门控(跨类绝不互配)
+```
+
+调试:`RKNN_TRACK_DEBUG=1` 输出 NEW(带 best_iou)/UNMATCH/REACT 事件行,`=2` 加每帧轨迹状态;
+调试行含模型名(det/pose/seq 空间相互独立,勿混着分析)。
 
 ## 已知约束
 

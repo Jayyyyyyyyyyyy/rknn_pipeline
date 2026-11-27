@@ -46,6 +46,20 @@ label:                # 检测框标签(类别名+置信度,画在框内左上�
   size_small: 14      # 小字号(大字号放不下时降级)
   alpha: 180          # 标签底色不透明度(0-255)
 
+track:                # ByteTrack 多目标跟踪(Post 后单写者 stage,给检测框分配 track_id)
+  enable: true
+  high: 0.5           # 高分门槛(第一轮匹配 + 可新建轨迹的检测)
+  low: 0.1            # 低分门槛(低于丢弃;low~high 之间只用于恢复已有轨迹)
+  new: 0.6            # 新建轨迹门槛(高于此分数的未匹配检测才建新 id)
+  confirm: 0.8        # 直通确认门槛(score>=confirm 的新轨迹立即 confirmed,防检测闪断造新 id)
+  match: 0.8          # 第一轮 IoU 距离阈值(1-IoU,越小越严)
+  match_unconf: 0.7   # 未确认新轨迹的匹配阈值
+  match2: 0.5         # 第二轮低分恢复阈值
+  fps: 30             # 源帧率(lost 生命周期换算)
+  max_lost_s: 1.0     # lost 轨迹保留秒数(超过即删除,id 永不复用)
+  min_area: 100       # 最小框面积(像素,过滤噪声)
+  class_gate: true    # 类别门控(不同类别绝不互配)
+
 monitor:
   period_ms: 1000
   console: true

@@ -22,10 +22,12 @@ class PostExecutor {
   bool start(const std::vector<std::shared_ptr<ModelSession>>& sessions,
              BoundedQueue<PostJob>& in,
              Aggregator& agg,
+             BoundedQueue<Result>* track_q,  // 非 null = 经 track stage 中转
              int nthreads,
              const int* cpu_ids) {
     in_ = &in;
     agg_ = &agg;
+    track_q_ = track_q;
     for (auto& s : sessions) by_id_[s->cfg.id] = s.get();
     running_ = true;
     // 每线程一个 worker,共享输入队列;权重轮询在 NPU->Post 的入队处不好做,
@@ -65,7 +67,15 @@ class PostExecutor {
       r.drop_reason = res.ok ? 0 : 4;  // 失败也推记录,让 monitor 统一计 err
       ring_->push(r);
       if (!res.ok) continue;
-      agg_->push(std::move(res));
+      // track stage 开启时投递到 track 队列(单写者 tracker 线程),否则直达聚合器
+      if (track_q_) {
+        if (!track_q_->push(std::move(res))) {
+          // track 队满:丢该帧跟踪(记入 monitor drop_q),聚合器拿旧结果
+          continue;
+        }
+      } else {
+        agg_->push(std::move(res));
+      }
     }
   }
 
@@ -97,6 +107,7 @@ class PostExecutor {
   TraceRing* ring_;
   BoundedQueue<PostJob>* in_ = nullptr;
   Aggregator* agg_ = nullptr;
+  BoundedQueue<Result>* track_q_ = nullptr;
   std::map<uint32_t, ModelSession*> by_id_;
   std::vector<std::thread> workers_;
 };

@@ -16,6 +16,7 @@
 #include "../sink/rga_sink.h"
 #include "../source/mpp_decoder.h"
 #include "../source/uvc_decoder.h"
+#include "../track/bytetrack.h"
 #include "../utils/yaml.h"
 #include "scheduler/npu_exec.h"
 #include "scheduler/post_exec.h"
@@ -49,6 +50,9 @@ struct PipelineConfig {
   // 检测框标签(类别名+置信度,画进 overlay 层随框线一次 blend)
   bool label_enable = true;
   int label_size = 20, label_size_small = 14, label_alpha = 180;
+  // ByteTrack 多目标跟踪(Post 之后、Aggregator 之前的单写者 stage)
+  bool track_enable = false;
+  track::TrackConfig track;
   std::vector<ModelConfig> models;
 };
 
@@ -69,6 +73,7 @@ class Pipeline {
  private:
   bool load_model_sessions(std::string* err);
   void decode_loop();
+  void track_loop();
 
   PipelineConfig cfg_;
   Monitor mon_;
@@ -80,12 +85,14 @@ class Pipeline {
 
   BoundedQueue<sched::NpuJob> q_npu_{16, BoundedQueue<sched::NpuJob>::DROP_OLDEST};
   BoundedQueue<sched::PostJob> q_post_{16, BoundedQueue<sched::PostJob>::DROP_OLDEST};
+  BoundedQueue<Result> q_track_{32, BoundedQueue<Result>::DROP_OLDEST};
   sched::RgaExecutor rga_{mon_, nullptr};
   sched::NpuExecutor npu_{mon_, nullptr};
   sched::PostExecutor post_{mon_, nullptr};
   std::unique_ptr<FrameSource> src_;
   RgaSink rga_sink_;
   std::thread decode_th_;
+  std::thread track_th_;
   std::atomic<bool> running_{false};
   TraceRing* ring_rga_ = nullptr;
   TraceRing* ring_npu_ = nullptr;

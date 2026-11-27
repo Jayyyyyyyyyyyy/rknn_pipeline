@@ -58,8 +58,9 @@ class TextCache {
   int label_w(const char* s, int slot) { return text_width(s, slot) + 2 * kPadX; }
   int label_h(int slot) const { return text_height(slot) + 2 * kPadY; }
 
-  // 在 (x,y) 画标签:半透明底 + 白字。x/y 允许越界,内部逐像素 clamp。
-  void draw_label(const RgbaView& im, int x, int y, const char* s, int slot) {
+  // 在 (x,y) 画标签:半透明底 + 文字(默认白;id 标签传黄色)。x/y 允许越界,内部逐像素 clamp。
+  void draw_label(const RgbaView& im, int x, int y, const char* s, int slot,
+                  const Bgra& text = Bgra{255, 255, 255, 255}) {
     set_slot(slot);
     const int lw = label_w(s, slot), lh = label_h(slot);
     rgba_fill(im, x, y, x + lw, y + lh, Bgra{0, 0, 0, (uint8_t)a_bg_});
@@ -67,7 +68,7 @@ class TextCache {
     int pen = x + kPadX;
     for (const unsigned char* p = (const unsigned char*)s; *p; ++p) {
       const Glyph& g = glyph(*p, slot);
-      blend_glyph(im, pen + g.bx, baseline - g.by, g);
+      blend_glyph(im, pen + g.bx, baseline - g.by, g, text);
       pen += g.adv;
     }
   }
@@ -119,8 +120,10 @@ class TextCache {
     return cache_.emplace(key, std::move(g)).first->second;
   }
 
-  // 白字 coverage 混进 overlay:rgb = 255*c,a = a_bg + (255-a_bg)*c(近似 >>8)
-  void blend_glyph(const RgbaView& im, int x0, int y0, const Glyph& g) const {
+  // 文字 coverage 混进 overlay:rgb = text*c(coverage 越满越接近文字色),
+  // a = a_bg + (255-a_bg)*c(近似 >>8);c=0 时等于底色,边缘即文字色抗锯齿
+  void blend_glyph(const RgbaView& im, int x0, int y0, const Glyph& g,
+                   const Bgra& text) const {
     if (g.cov.empty()) return;
     for (int r = 0; r < g.h; ++r) {
       const int py = y0 + r;
@@ -133,7 +136,9 @@ class TextCache {
         const int c = cov[cx];
         if (!c) continue;
         Bgra& p = row[px];
-        p.b = p.g = p.r = (uint8_t)c;
+        p.b = (uint8_t)((text.b * c) >> 8);
+        p.g = (uint8_t)((text.g * c) >> 8);
+        p.r = (uint8_t)((text.r * c) >> 8);
         p.a = (uint8_t)(a_bg_ + (((255 - a_bg_) * c) >> 8));
       }
     }
@@ -148,25 +153,38 @@ class TextCache {
   std::unordered_map<uint64_t, Glyph> cache_;
 };
 
-// 检测框内左上角画"类别名 0.93"。高不够先降小字号,再不够跳过(标签不越框)。
+// 检测框标签,两段式布局(id 拆到右下角独立块,不再和类别/置信度挤一行):
+//   左上角  "car 92%"   黑底白字 —— 类别 + 置信度(整数百分比,更省宽)
+//   右下角  "#12"       黑底黄字 —— track id(高亮色,一眼锁定跨帧一致性)
+// 主标签大字号优先;id 标签只在"不与主标签重叠"时画,双行都放不下的小框只画主标签。
 // 只处理纯检测框(pose 的 Det nk>0 跳过);框/标签坐标全部逐像素 clamp。
 inline void rgba_draw_labels(const RgbaView& im, const std::vector<Det>& dets, TextCache& tc) {
   constexpr int kInset = 4;  // 标签与框线的内边距
-  char label[48];
+  char main_label[40], id_label[12];
   for (const auto& d : dets) {
     if (d.nk > 0) continue;
     float sc = d.score < 0.f ? 0.f : (d.score > 1.f ? 1.f : d.score);
-    snprintf(label, sizeof label, "%s %.2f", det_class_name(d.cls), sc);
+    snprintf(main_label, sizeof main_label, "%s %.0f%%", det_class_name(d.cls), sc * 100.f);
+    const bool has_tid = d.tid >= 0;
+    if (has_tid) snprintf(id_label, sizeof id_label, "#%d", d.tid);
     int x1 = (int)d.x1, y1 = (int)d.y1, x2 = (int)d.x2, y2 = (int)d.y2;
     if (x1 > x2) std::swap(x1, x2);
     if (y1 > y2) std::swap(y1, y2);
     for (int slot = 0; slot < 2; ++slot) {
-      const int lw = tc.label_w(label, slot), lh = tc.label_h(slot);
+      const int lw = tc.label_w(main_label, slot), lh = tc.label_h(slot);
       // 框太小放不下:试小字号;小字号也不行就只画框
-      if (lw + 2 * kInset <= x2 - x1 && lh + 2 * kInset <= y2 - y1) {
-        tc.draw_label(im, x1 + kInset, y1 + kInset, label, slot);
-        break;
+      if (lw + 2 * kInset > x2 - x1 || lh + 2 * kInset > y2 - y1) continue;
+      tc.draw_label(im, x1 + kInset, y1 + kInset, main_label, slot);
+      if (has_tid) {
+        const int iw = tc.label_w(id_label, slot), ih = tc.label_h(slot);
+        const int ix = x2 - kInset - iw, iy = y2 - kInset - ih;
+        // 右下角:整行在主标签下方,或与主标签同行但在其右侧,才不会叠字
+        const bool below = iy >= y1 + kInset + lh;
+        const bool right = ix >= x1 + kInset + lw;
+        if (ix >= x1 + kInset && iy >= y1 + kInset && (below || right))
+          tc.draw_label(im, ix, iy, id_label, slot, Bgra{0, 255, 255, 255});  // 黄字
       }
+      break;
     }
   }
 }
