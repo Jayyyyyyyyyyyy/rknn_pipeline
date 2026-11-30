@@ -7,5 +7,10 @@ mkdir -p "$BUILD"
 cd "$BUILD"
 cmake .. -DRKNN_ROOT="$PROJ/third_party/librknn_api" \
          -DCMAKE_BUILD_TYPE=Release
-make -j"$(nproc)" run_pipeline test_post test_seg
+make -j"$(nproc)" run_pipeline test_post test_seg test_track
+# 测试不是只编译:全部跑一遍,编译期就拦住回归(golden 测试依赖 tests/golden 数据)
+for t in test_post test_seg test_track; do
+  echo "--- run $t ---"
+  "$BUILD/$t"
+done
 echo "OK: $BUILD/run_pipeline"

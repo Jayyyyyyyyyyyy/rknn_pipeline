@@ -547,7 +547,7 @@ class ByteTracker {
     return n;
   }
   size_t total_tracks() const { return tracks_.size(); }
-  int total_ids() const { return next_id_; }
+  int total_ids() const { return next_id_ - 1; }  // 已分配 id 数(next_id_ 从 1 起步)
 
  private:
   template <typename DetT>
