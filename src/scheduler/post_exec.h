@@ -61,6 +61,7 @@ class PostExecutor {
       res.model_name = s->cfg.name;
       res.frame_seq = j.frame_seq;
       res.t_capture_ns = j.t_capture;
+      res.data.classes = &s->cfg.classes;  // 模型类别名表(渲染层用,空=内置兼容表)
       res.ok = run_post(*s, res.data);
       r.t_post_end = now_ns();
       r.t_result = now_ns();

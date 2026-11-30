@@ -28,9 +28,11 @@ struct PipelineConfig {
   bool video_from_cli = false;  // CLI --video 优先于 yaml
   bool out_from_cli = false;
   bool rtsp_from_cli = false;
+  bool monitor_console_from_cli = false;  // CLI --no-monitor 优先于 yaml
+  bool monitor_jsonl_from_cli = false;    // CLI --monitor-jsonl 优先于 yaml
   std::string rtsp_url;  // 空 = 不推流;如 rtsp://127.0.0.1:8554/live
-  int max_frames = 0;
-  int warmup_frames = 0;
+  int max_frames = -1;    // 0=不限帧; -1=CLI 未指定(待 yaml 并入,setup 归一化)
+  int warmup_frames = -1;  // -1=CLI 未指定(待 yaml 并入,setup 归一化)
   // cpu 绑核
   int cpu_a55[4] = {0, 1, 2, 3};
   int cpu_a76[4] = {4, 5, 6, 7};
@@ -54,6 +56,11 @@ struct PipelineConfig {
   bool track_enable = false;
   track::TrackConfig track;
   std::vector<ModelConfig> models;
+
+  // yaml 顶层并入本配置:同名字段只有"CLI 未显式指定"时才被 yaml 覆盖。
+  // 优先级单点(--video/--out/--rtsp/--max-frames/--warmup/--pace/
+  // --no-monitor/--monitor-jsonl 全收敛到这里)
+  void merge_yaml_defaults(const mini::Node* root);
 };
 
 class Pipeline {

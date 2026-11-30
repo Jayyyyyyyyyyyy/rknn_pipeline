@@ -71,8 +71,8 @@ int main(int argc, char** argv) {
     else if (k == "--warmup") { if (i + 1 >= argc) return usage(), 1; cfg.warmup_frames = atoi(argv[++i]); }
     else if (k == "--npu-workers") { if (i + 1 >= argc) return usage(), 1; cfg.npu_workers = atoi(argv[++i]); }
     else if (k == "--post-threads") { if (i + 1 >= argc) return usage(), 1; cfg.post_threads = atoi(argv[++i]); }
-    else if (k == "--monitor-jsonl") { if (!val(cfg.monitor_jsonl)) return usage(), 1; }
-    else if (k == "--no-monitor") { cfg.monitor_console = false; }
+    else if (k == "--monitor-jsonl") { if (!val(cfg.monitor_jsonl)) return usage(), 1; cfg.monitor_jsonl_from_cli = true; }
+    else if (k == "--no-monitor") { cfg.monitor_console = false; cfg.monitor_console_from_cli = true; }
     else if (k == "--pace") { cfg.pace = true; }  // 按视频帧率节流解码,完整跑完不丢帧
     else if (k == "--cam-size") {
       if (!val(t)) return usage(), 1;

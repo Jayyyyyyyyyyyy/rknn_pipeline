@@ -28,6 +28,11 @@ inline const char* det_class_name(int cls) {
       "ball", "pole", "dog", "trike", "hydrant"};
   return (cls >= 0 && cls < 15) ? kNames[cls] : "obj";
 }
+// 模型自带类别名表优先(空表/越界回退内置表)
+inline const char* det_class_name(int cls, const std::vector<std::string>* classes) {
+  if (classes && cls >= 0 && cls < (int)classes->size()) return (*classes)[cls].c_str();
+  return det_class_name(cls);
+}
 
 class TextCache {
  public:
@@ -158,13 +163,15 @@ class TextCache {
 //   右下角  "#12"       黑底黄字 —— track id(高亮色,一眼锁定跨帧一致性)
 // 主标签大字号优先;id 标签只在"不与主标签重叠"时画,双行都放不下的小框只画主标签。
 // 只处理纯检测框(pose 的 Det nk>0 跳过);框/标签坐标全部逐像素 clamp。
-inline void rgba_draw_labels(const RgbaView& im, const std::vector<Det>& dets, TextCache& tc) {
+inline void rgba_draw_labels(const RgbaView& im, const std::vector<Det>& dets, TextCache& tc,
+                             const std::vector<std::string>* classes = nullptr) {
   constexpr int kInset = 4;  // 标签与框线的内边距
   char main_label[40], id_label[12];
   for (const auto& d : dets) {
     if (d.nk > 0) continue;
     float sc = d.score < 0.f ? 0.f : (d.score > 1.f ? 1.f : d.score);
-    snprintf(main_label, sizeof main_label, "%s %.0f%%", det_class_name(d.cls), sc * 100.f);
+    snprintf(main_label, sizeof main_label, "%s %.0f%%", det_class_name(d.cls, classes),
+             sc * 100.f);
     const bool has_tid = d.tid >= 0;
     if (has_tid) snprintf(id_label, sizeof id_label, "#%d", d.tid);
     int x1 = (int)d.x1, y1 = (int)d.y1, x2 = (int)d.x2, y2 = (int)d.y2;

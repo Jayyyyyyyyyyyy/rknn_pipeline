@@ -7,32 +7,40 @@
 #define LOGI(...) std::fprintf(stderr, __VA_ARGS__)
 #endif
 
+// yaml 顶层并入配置:同名字段只有"CLI 未显式指定"时才被 yaml 覆盖。
+// max_frames/warmup 以 -1 表示"CLI 未指定",setup() 归一化为 0。
+// (修复 max_frames/warmup/console/jsonl 曾被 yaml 无条件覆盖的残留 ——
+//  与 v2.0.0 修过的"yaml 覆盖 CLI"同类坑)
+void PipelineConfig::merge_yaml_defaults(const mini::Node* root) {
+  if (!root) return;
+  std::string yout = root->str("out", "");
+  if (!yout.empty() && !out_from_cli) out_mp4 = yout;
+  std::string yv = root->str("video", "");
+  if (!yv.empty() && !video_from_cli) video = yv;
+  std::string yrtsp = root->str("rtsp", "");
+  if (!yrtsp.empty() && !rtsp_from_cli) rtsp_url = yrtsp;
+  int mf = root->int_("max_frames", -1);
+  if (mf > 0 && max_frames < 0) max_frames = mf;
+  int wf = root->int_("warmup", -1);
+  if (wf >= 0 && warmup_frames < 0) warmup_frames = wf;
+  pace = root->bool_("pace", pace);
+  if (auto m = root->get("monitor")) {
+    monitor_period_ms = m->int_("period_ms", monitor_period_ms);
+    if (!monitor_console_from_cli) monitor_console = m->bool_("console", monitor_console);
+    if (auto ex = m->get("export"); ex && !monitor_jsonl_from_cli)
+      monitor_jsonl = ex->str("jsonl", "");
+  }
+}
+
 bool Pipeline::load_yaml(const std::string& path, std::string* err) {
   auto root = mini::parse_file(path, err);
   if (!root) return false;
-  // yaml 仅在对应字段未被 CLI 指定时才生效(CLI --video/--out 优先)
-  std::string yout = root->str("out", "");
-  if (!yout.empty() && !cfg_.out_from_cli) cfg_.out_mp4 = yout;
-  std::string yv = root->str("video", "");
-  if (!yv.empty() && !cfg_.video_from_cli) cfg_.video = yv;
-  std::string yrtsp = root->str("rtsp", "");
-  if (!yrtsp.empty() && !cfg_.rtsp_from_cli) cfg_.rtsp_url = yrtsp;
-  // yaml 里 max_frames 只有正数才覆盖(CLI --max-frames 优先;0/缺省 = 跟随 CLI)
-  { int mf = root->int_("max_frames", -1); if (mf > 0) cfg_.max_frames = mf; }
-  cfg_.warmup_frames = root->int_("warmup", cfg_.warmup_frames);
-  cfg_.pace = root->bool_("pace", cfg_.pace);
+  cfg_.merge_yaml_defaults(root.get());
 
   if (auto m = root->get("aggregator")) {
     auto mode = m->str("mode", "latest");
     cfg_.agg_mode = (mode == "window") ? Aggregator::WINDOW : Aggregator::LATEST;
     cfg_.join_window_frames = m->int_("join_window_frames", cfg_.join_window_frames);
-  }
-  if (auto m = root->get("monitor")) {
-    cfg_.monitor_period_ms = m->int_("period_ms", cfg_.monitor_period_ms);
-    cfg_.monitor_console = m->bool_("console", true);
-    if (auto ex = m->get("export")) {
-      cfg_.monitor_jsonl = ex->str("jsonl", "");
-    }
   }
   if (auto m = root->get("label")) {
     cfg_.label_enable = m->bool_("enable", cfg_.label_enable);
@@ -80,6 +88,8 @@ bool Pipeline::load_yaml(const std::string& path, std::string* err) {
       }
       c.conf = item->float_("conf", 0.25f);
       c.every_n = item->int_("every_n", c.every_n);
+      if (auto cl = item->get("classes"))
+        for (auto& n : cl->list) c.classes.push_back(n->scalar);
       cfg_.models.push_back(c);
     }
   }
@@ -104,6 +114,8 @@ bool Pipeline::load_model_sessions(std::string* err) {
 }
 
 bool Pipeline::setup(std::string* err) {
+  if (cfg_.max_frames < 0) cfg_.max_frames = 0;      // CLI/yaml 都未指定
+  if (cfg_.warmup_frames < 0) cfg_.warmup_frames = 0;
   if (cfg_.models.empty()) {
     if (err) *err = "没有模型配置";
     return false;
@@ -156,7 +168,6 @@ bool Pipeline::setup(std::string* err) {
   post_.start(sessions_, q_post_, agg_, cfg_.track_enable ? &q_track_ : nullptr,
               cfg_.post_threads, cfg_.cpu_a76);
   if (cfg_.track_enable) {
-    track_th_ = std::thread([this] { track_loop(); });
     LOGI("[track] ByteTrack 开启: high=%.2f low=%.2f new=%.2f match=%.2f max_lost=%.1fs\n",
          cfg_.track.high, cfg_.track.low, cfg_.track.new_track, cfg_.track.match1,
          cfg_.track.max_lost_s);
@@ -181,6 +192,11 @@ void Pipeline::start() {
   mon_.enable_sigsegv();
   mon_.start();
   decode_th_ = std::thread([this] { decode_loop(); });
+  // track 线程必须在 running_=true 之后创建:track_loop 入口 while(running_)
+  // 若在 setup() 里抢先启动并先执行检查,循环直接退出,消费者永久消失
+  // (q_track_ 满仓、聚合器饿死 —— 间歇性复现过的竞态)
+  if (cfg_.track_enable)
+    track_th_ = std::thread([this] { track_loop(); });
 }
 
 int Pipeline::run() {

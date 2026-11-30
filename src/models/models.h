@@ -33,6 +33,8 @@ struct ModelConfig {
   bool kpt_decoded = true;
   std::string seg_impl = "auto";  // auto | neon | scalar
   uint32_t id = 0;
+  // 类别名表(模型属性,渲染层只管画);空 = 用内置 obstacle 15 类兼容表
+  std::vector<std::string> classes;
 };
 
 struct ModelSession {

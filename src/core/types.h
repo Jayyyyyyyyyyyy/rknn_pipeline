@@ -116,6 +116,7 @@ class Frame {
 // Result:某模型对某帧的输出。聚合器按 frame_seq 收集。
 // ---------------------------------------------------------------------------
 struct DetResult {
+  const std::vector<std::string>* classes = nullptr;  // 模型类别名表(渲染用,不拥有)
   std::vector<Det> dets;            // det / pose 共用;pose 的 nk>0
   std::vector<uint8_t> mask;        // seg:argmax 类别图 (640*640)
   int mask_w = 0, mask_h = 0;
