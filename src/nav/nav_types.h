@@ -35,6 +35,17 @@ struct NavConfig {
 
   // seg 结果最大新鲜度(ms),超过视为感知无效
   int max_result_age_ms = 1000;
+
+  // M3 LK 光流稳像:seg 更新间隙按帧间全局位移外推走廊偏移,并抑制单次跳变
+  struct StabCfg {
+    bool enable = true;
+    int scale = 4;                // Y 下采样倍数(LK 输入 = 帧/scale)
+    int levels = 3;               // 金字塔层数
+    float inlier_min = 0.40f;     // 内点率下限,低于视为位移不可信(本帧不外推)
+    float max_disp_norm = 0.25f;  // 单帧位移上限(帧宽比例),超限视为无效
+    float jump = 0.06f;           // |原始-预测| 超过此值视为可疑跳变
+    float accept = 0.6f;          // 正常融合增益(0~1)
+  } stab;
 };
 
 enum class NavState { Straight = 0, VeerLeft, VeerRight, Stop, CorridorLost, SensorWarn };

@@ -1,6 +1,8 @@
 #include "pipeline.h"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <map>
 
 #include "../aggregator/depth_agg.h"
@@ -97,6 +99,15 @@ bool Pipeline::load_yaml(const std::string& path, std::string* err) {
     cfg_.nav.obstacle_side_thresh =
         m->float_("obstacle_side_thresh", cfg_.nav.obstacle_side_thresh);
     cfg_.nav.max_result_age_ms = m->int_("max_result_age_ms", cfg_.nav.max_result_age_ms);
+    if (auto s = m->get("stab")) {
+      cfg_.nav.stab.enable = s->bool_("enable", cfg_.nav.stab.enable);
+      cfg_.nav.stab.scale = s->int_("scale", cfg_.nav.stab.scale);
+      cfg_.nav.stab.levels = s->int_("levels", cfg_.nav.stab.levels);
+      cfg_.nav.stab.inlier_min = s->float_("inlier_min", cfg_.nav.stab.inlier_min);
+      cfg_.nav.stab.max_disp_norm = s->float_("max_disp_norm", cfg_.nav.stab.max_disp_norm);
+      cfg_.nav.stab.jump = s->float_("jump", cfg_.nav.stab.jump);
+      cfg_.nav.stab.accept = s->float_("accept", cfg_.nav.stab.accept);
+    }
   }
   if (auto list = root->get("models")) {
     cfg_.models.clear();
@@ -175,6 +186,19 @@ bool Pipeline::setup(std::string* err) {
       return false;
     }
     if (!nav_.setup(cfg_.nav, err)) return false;
+    if (cfg_.nav.stab.enable) {
+      FlowParams fp;
+      fp.scale = std::max(1, cfg_.nav.stab.scale);
+      fp.levels = std::max(1, cfg_.nav.stab.levels);
+      fp.inlier_min = cfg_.nav.stab.inlier_min;
+      fp.max_disp_norm = cfg_.nav.stab.max_disp_norm;
+      flow_.configure(fp);
+      LOGI("[nav] LK 稳像: scale=%d levels=%d inlier=%.2f max_disp=%.2f jump=%.3f accept=%.2f\n",
+           fp.scale, fp.levels, fp.inlier_min, fp.max_disp_norm, cfg_.nav.stab.jump,
+           cfg_.nav.stab.accept);
+    } else {
+      flow_.reset();
+    }
     LOGI("[nav] 开启: model=%s path_class=%d rows=%.2f~%.2f deadband=%.3f strong=%.3f\n",
          cfg_.nav.model.c_str(), cfg_.nav.path_class, cfg_.nav.row_top, cfg_.nav.row_bottom,
          cfg_.nav.deadband, cfg_.nav.strong);
@@ -297,6 +321,9 @@ void Pipeline::decode_loop() {
   const double src_fps = src_ && src_->fps() > 1 ? src_->fps() : 30.0;
   const std::chrono::nanoseconds frame_dt{(long long)(1e9 / src_fps)};
   auto next_slot = std::chrono::steady_clock::now();
+  const bool flow_dbg = std::getenv("RKNN_FLOW_DEBUG") != nullptr;
+  int flow_dbg_n = 0;
+  double flow_ms = 0.0, sync_ms = 0.0, comp_ms = 0.0;
   while (running_.load()) {
     if (cfg_.ext_stop && *cfg_.ext_stop != 0) {
       LOGI("[pipeline] 收到停止信号,收尾...\n");
@@ -305,6 +332,27 @@ void Pipeline::decode_loop() {
     DecodedFrame df;
     if (!src_->next(df)) break;
     Frame f = Frame::share(std::move(df), src_.get());
+    // M3:LK 稳像在解码线程内联跑(1/scale Y 平面),结果给 nav 做间隙外推
+    const bool flow_on = cfg_.nav.enable && cfg_.nav.stab.enable;
+    FlowMotion flow_m;
+    if (flow_on) {
+      const DecodedFrame& raw = f.raw();
+      if (raw.ptr) {
+        const int64_t ft0 = now_ns();
+        Mp4MppDecoder::cpu_begin(raw);
+        const int64_t ft1 = now_ns();
+        flow_m = flow_.compute(raw.ptr, raw.width, raw.height, raw.hor_stride);
+        const int64_t ft2 = now_ns();
+        Mp4MppDecoder::cpu_end(raw);
+        sync_ms = sync_ms * 0.9 + (ft1 - ft0) / 1e6 * 0.1;
+        comp_ms = comp_ms * 0.9 + (ft2 - ft1) / 1e6 * 0.1;
+        flow_ms = flow_ms * 0.9 + (now_ns() - ft0) / 1e6 * 0.1;
+        // RKNN_FLOW_DEBUG=1:每秒一行光流统计(否则零开销)
+        if (flow_dbg && flow_m.ok && ++flow_dbg_n % 30 == 0)
+          LOGI("[flow] dx=%+.1f dy=%+.1fpx inlier=%.2f pts=%d avg=%.2fms (sync=%.2f comp=%.2f)\n",
+               flow_m.dx, flow_m.dy, flow_m.inlier, flow_m.points, flow_ms, sync_ms, comp_ms);
+      }
+    }
     // sink 要在 dispatch 前多拿一份引用(dispatch 会释放解码线程那份)
     Frame keep;
     const bool want_out = !cfg_.out_mp4.empty() || !cfg_.rtsp_url.empty();
@@ -316,7 +364,8 @@ void Pipeline::decode_loop() {
     if (changed) annotate_depth(draw);  // 框内深度众数 -> Det::dist(米)
     if (cfg_.nav.enable) {
       NavEvent ev;
-      if (nav_.update(draw, src_->width(), src_->height(), now_ns() / 1000, &ev)) {
+      if (nav_.update(draw, src_->width(), src_->height(), now_ns() / 1000,
+                      flow_on ? &flow_m : nullptr, &ev)) {
         if (ev.dist_m >= 0.f)
           LOGI("[nav] %s (state=%s side=%s offset=%+.3f urg=%s dist=%.1fm frame=%lld)\n",
                nav_event_text(ev), nav_state_name(ev.state), nav_side_name(ev.side),

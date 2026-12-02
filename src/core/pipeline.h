@@ -102,6 +102,7 @@ class Pipeline {
   std::unique_ptr<FrameSource> src_;
   RgaSink rga_sink_;
   NavStage nav_;
+  LkFlow flow_;  // M3 光流稳像(decode 线程独占)
   std::thread decode_th_;
   std::thread track_th_;
   std::atomic<bool> running_{false};

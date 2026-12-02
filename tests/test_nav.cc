@@ -8,8 +8,10 @@
 #include <vector>
 
 #include "decision.h"
+#include "flow_lk.h"
 #include "nav_types.h"
 #include "obstacle_fuse.h"
+#include "offset_stab.h"
 #include "path_scan.h"
 
 #define CHECK(cond) do { if (!(cond)) { std::fprintf(stderr, "FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond); std::exit(1); } } while (0)
@@ -235,7 +237,7 @@ static void test_decision_stop() {
   NavDecision d3(c);
   auto q = perc(0, 0.f);
   q.obstacle_count = 1;
-  q.obstacles[0] = mk_ob(3.0f, NavSide::Center, 0.f);
+  q.obstacles[0] = mk_ob(c.stop_dist_m + 1.0f, NavSide::Center, 0.f);
   for (int i = 0; i < 30; ++i) {
     CHECK(!d3.update(q, &e));
     q.t_us += 33333;
@@ -400,6 +402,94 @@ static void test_fuse_stop_integration() {
   CHECK(d2.state() == NavState::Straight);
 }
 
+// ── 13) LK 光流:合成纹理平移(tx,ty)恢复;大位移/无特征判无效 ──
+static void make_luma(std::vector<uint8_t>& buf, int w, int h, int shift_x, int shift_y) {
+  buf.assign((size_t)w * h, 0);
+  for (int y = 0; y < h; ++y) {
+    for (int x = 0; x < w; ++x) {
+      const int sx = std::clamp(x - shift_x, 0, w - 1);
+      const int sy = std::clamp(y - shift_y, 0, h - 1);
+      uint32_t v = (uint32_t)sx * 1949u + (uint32_t)sy * 1973u + (uint32_t)(sx * sy) * 17u;
+      v ^= v >> 13;
+      v *= 2654435761u;
+      v ^= v >> 16;
+      buf[(size_t)y * w + x] = (uint8_t)(v >> 24);
+    }
+  }
+}
+
+static void test_flow_lk() {
+  FlowParams fp;
+  fp.scale = 2;
+  fp.levels = 3;
+  fp.inlier_min = 0.3f;
+  const int w = 160, h = 120;
+
+  LkFlow flow;
+  flow.configure(fp);
+  std::vector<uint8_t> a, b;
+  make_luma(a, w, h, 0, 0);
+  make_luma(b, w, h, 4, -2);
+  CHECK(!flow.compute(a.data(), w, h, w).ok);  // 首帧只建基准
+  const FlowMotion m = flow.compute(b.data(), w, h, w);
+  CHECK(m.ok);
+  CHECK(std::fabs(m.dx - 4.f) <= 1.f);   // 源帧像素
+  CHECK(std::fabs(m.dy + 2.f) <= 1.f);
+  CHECK(m.points >= 8 && m.inlier >= 0.3f);
+
+  // 大位移(> max_disp_norm*帧宽)判无效
+  LkFlow big;
+  big.configure(fp);
+  std::vector<uint8_t> c;
+  make_luma(c, w, h, 60, 0);
+  CHECK(!big.compute(a.data(), w, h, w).ok);
+  CHECK(!big.compute(c.data(), w, h, w).ok);
+
+  // 基准帧无角点(纯色)-> 下一帧无法跟踪
+  LkFlow flat;
+  flat.configure(fp);
+  std::vector<uint8_t> gray(w * h, 120);
+  CHECK(!flat.compute(gray.data(), w, h, w).ok);
+  CHECK(!flat.compute(a.data(), w, h, w).ok);
+}
+
+// ── 14) 偏移稳定器:光流外推 / 单次跳变抑制 / 连续跳变接受 / 抖动收敛 ──
+static void test_offset_stab() {
+  OffsetStab s;
+  s.configure(0.06f, 0.6f);
+  s.on_seg(0.10f);
+  CHECK(near(s.offset(), 0.10f));
+  for (int i = 0; i < 5; ++i) s.on_frame(true, 0.01f);
+  CHECK(near(s.offset(), 0.15f));  // 光流外推 5 帧
+  s.on_seg(0.15f);                 // 与预测一致:保持
+  CHECK(near(s.offset(), 0.15f));
+
+  // 单次大跳变(掩码闪变):只小步修正,不跟随
+  s.on_seg(-0.20f);
+  CHECK(s.offset() > 0.0f);
+  // 连续第二次大偏差:真实变化,直接接受
+  s.on_seg(-0.20f);
+  CHECK(near(s.offset(), -0.20f));
+
+  // 光流失效时不外推
+  OffsetStab f;
+  f.configure(0.06f, 0.6f);
+  f.on_seg(0.10f);
+  f.on_frame(false, 0.05f);
+  CHECK(near(f.offset(), 0.10f));
+
+  // 抖动抑制:原始值交替 ±0.02,输出幅度显著缩小(稳态约 0.43 倍)
+  OffsetStab j;
+  j.configure(0.06f, 0.6f);
+  j.on_seg(0.f);
+  float max_out = 0.f;
+  for (int i = 0; i < 40; ++i) {
+    j.on_seg((i & 1) ? 0.02f : -0.02f);
+    if (i >= 10) max_out = std::max(max_out, std::fabs(j.offset()));
+  }
+  CHECK(max_out < 0.012f);
+}
+
 int main() {
   test_scan_center_shift();
   test_scan_letterbox();
@@ -413,6 +503,8 @@ int main() {
   test_row_span();
   test_fuse_obstacles();
   test_fuse_stop_integration();
+  test_flow_lk();
+  test_offset_stab();
   std::puts("test_nav OK");
   return 0;
 }
