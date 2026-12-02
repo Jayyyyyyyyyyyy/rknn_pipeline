@@ -51,6 +51,7 @@ class Frame {
       df_ = o.df_;
       owner_ = o.owner_;
       refs_ = o.refs_;
+      t_capture_ns_ = o.t_capture_ns_;
       add_ref();
     }
     return *this;

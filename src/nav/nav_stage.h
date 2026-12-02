@@ -1,0 +1,73 @@
+#pragma once
+// NavStage:把聚合结果里的 seg 类别图喂给走廊扫描 + 决策,产出播报事件与横幅文本。
+// 在 decode_loop 内联调用(纯 CPU,<0.2ms);时间戳由调用方注入,便于单测。
+#include <memory>
+#include <string>
+
+#include "decision.h"
+#include "nav_types.h"
+#include "path_scan.h"
+#include "../core/types.h"  // JoinedFrame / Result / ModelKind
+
+class NavStage {
+ public:
+  bool setup(const NavConfig& c, std::string* err) {
+    cfg_ = c;
+    if (cfg_.path_class < 0 || cfg_.path_class > 255) {
+      if (err) *err = "nav.path_class 越界(0~255)";
+      return false;
+    }
+    if (cfg_.row_top >= cfg_.row_bottom) {
+      if (err) *err = "nav.rows: top 必须小于 bottom";
+      return false;
+    }
+    dec_ = std::make_unique<NavDecision>(cfg_);
+    return true;
+  }
+
+  // 每帧(有结果更新时)调用;返回 true = 产生新播报事件(*ev 有效)
+  bool update(const JoinedFrame& j, int frame_w, int frame_h, int64_t now_us, NavEvent* ev) {
+    const Result* r = find_seg(j);
+    const bool fresh =
+        r && r->ok && !r->data.mask.empty() && r->data.mask_w > 0 && r->data.mask_h > 0 &&
+        r->t_capture_ns > 0 &&
+        now_us - r->t_capture_ns / 1000 <= (int64_t)cfg_.max_result_age_ms * 1000;
+    perc_ = NavPerception{};
+    perc_.t_us = now_us;
+    if (fresh) {
+      PathMaskView v;
+      v.mask = r->data.mask.data();
+      v.w = r->data.mask_w;
+      v.h = r->data.mask_h;
+      v.lb = nav_mask_letterbox(frame_w, frame_h, v.w, v.h);
+      const PathScanResult s = nav_scan_path(v, cfg_.path_class, cfg_.row_top, cfg_.row_bottom,
+                                             cfg_.check_rows, cfg_.check_min);
+      perc_.valid = true;
+      perc_.frame_seq = r->frame_seq;
+      perc_.corridor_found = s.corridor_found;
+      perc_.offset_norm = s.offset_norm;
+      perc_.width_norm = s.width_norm;
+    }
+    // M2:obstacles 由深度/det 融合填充
+    return dec_->update(perc_, ev);
+  }
+
+  NavState display_state() const { return dec_ ? dec_->state() : NavState::Straight; }
+  float ema_offset() const { return dec_ ? dec_->ema_offset() : 0.f; }
+  const NavPerception& perception() const { return perc_; }
+
+ private:
+  const Result* find_seg(const JoinedFrame& j) const {
+    if (!cfg_.model.empty()) {
+      auto it = j.by_model.find(cfg_.model);
+      if (it != j.by_model.end()) return &it->second;
+    }
+    for (auto& kv : j.by_model)
+      if (kv.second.kind == ModelKind::Segmentation) return &kv.second;
+    return nullptr;
+  }
+
+  NavConfig cfg_;
+  std::unique_ptr<NavDecision> dec_;
+  NavPerception perc_;
+};

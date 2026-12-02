@@ -1,0 +1,127 @@
+#pragma once
+// 盲道导航决策层核心类型。
+// M1:走廊感知(seg 类别图行扫描)+ 转向决策;障碍/深度字段已预留(M2 融合填充)。
+#include <cstdint>
+#include <string>
+
+struct NavConfig {
+  bool enable = false;
+  std::string model = "seg";  // seg 模型名(从聚合结果取)
+  int path_class = 0;         // 盲道类别 id(可行道路,默认 class 0)
+
+  // 中心线采样行带(原图归一化 y,底部=1.0);眼镜相机前视,近场从画面中部起
+  float row_top = 0.50f, row_bottom = 1.00f;
+  // 走廊存在判定:最近 check_rows 个采样行中至少 check_min 行命中
+  int check_rows = 3, check_min = 2;
+
+  // 转向阈值(帧宽归一化):|offset| < deadband 直行;deadband~strong 稍偏;>strong 强偏
+  float deadband = 0.008f;
+  float strong = 0.023f;
+  float ema_alpha = 0.35f;
+
+  // 时间基滞回(ms):进入快/退出慢,与帧率、every_n 无关
+  int lost_enter_ms = 500, lost_exit_ms = 300;
+  int stop_enter_ms = 200, stop_exit_ms = 600;
+
+  // 播报节奏(ms)
+  int event_min_interval_ms = 1800;  // 全局最小事件间隔(CRITICAL 豁免;0=关闭)
+  int stop_repeat_ms = 3000;         // STOP 周期重播(0=关闭)
+  int invalid_warn_ms = 2000;        // 感知连续无效超时 -> 一次告警
+
+  // STOP 判据(M2 障碍融合用;M1 无障碍不会触发)
+  float stop_dist_m = 1.5f;
+  float stop_block_ratio = 0.50f;
+
+  // seg 结果最大新鲜度(ms),超过视为感知无效
+  int max_result_age_ms = 1000;
+};
+
+enum class NavState { Straight = 0, VeerLeft, VeerRight, Stop, CorridorLost, SensorWarn };
+enum class NavSide { None = 0, Left, Center, Right };
+enum class NavUrgency { Info = 0, Warn, Critical };
+
+struct NavObstacle {
+  NavSide side = NavSide::None;
+  float dist_m = -1.f;      // 距离(米,深度众数);<0 = 未知
+  float block_ratio = 0.f;  // 障碍底边行:bbox 与走廊交叠宽 / 走廊宽
+  int cls = -1;
+};
+
+struct NavPerception {
+  bool valid = false;
+  int64_t t_us = 0;  // CLOCK_MONOTONIC 微秒(决策滞回时间基)
+  int64_t frame_seq = -1;
+  bool corridor_found = false;
+  float offset_norm = 0.f;  // 近端中心线相对画面中心(帧宽归一化,右正)
+  float width_norm = 0.f;   // 近端走廊宽(帧宽归一化)
+  int obstacle_count = 0;
+  NavObstacle obstacles[4];
+};
+
+struct NavEvent {
+  NavState state = NavState::Straight;
+  NavSide side = NavSide::None;
+  NavUrgency urgency = NavUrgency::Info;
+  float offset_norm = 0.f;
+  float dist_m = -1.f;  // STOP 时主要障碍距离
+  int cls = -1;
+  int64_t t_us = 0;
+  int64_t frame_seq = -1;
+};
+
+inline const char* nav_state_name(NavState s) {
+  switch (s) {
+    case NavState::Straight: return "straight";
+    case NavState::VeerLeft: return "veer_left";
+    case NavState::VeerRight: return "veer_right";
+    case NavState::Stop: return "stop";
+    case NavState::CorridorLost: return "corridor_lost";
+    case NavState::SensorWarn: return "sensor_warn";
+  }
+  return "?";
+}
+
+inline const char* nav_side_name(NavSide s) {
+  switch (s) {
+    case NavSide::None: return "none";
+    case NavSide::Left: return "left";
+    case NavSide::Center: return "center";
+    case NavSide::Right: return "right";
+  }
+  return "?";
+}
+
+inline const char* nav_urgency_name(NavUrgency u) {
+  switch (u) {
+    case NavUrgency::Info: return "info";
+    case NavUrgency::Warn: return "warn";
+    case NavUrgency::Critical: return "critical";
+  }
+  return "?";
+}
+
+// overlay 横幅(ASCII:DejaVu 字体无 CJK 字形)
+inline const char* nav_banner_text(NavState s) {
+  switch (s) {
+    case NavState::Straight: return "GO STRAIGHT";
+    case NavState::VeerLeft: return "KEEP LEFT";
+    case NavState::VeerRight: return "KEEP RIGHT";
+    case NavState::Stop: return "STOP";
+    case NavState::CorridorLost: return "NO PATH";
+    case NavState::SensorWarn: return "";
+  }
+  return "";
+}
+
+// 终端播报文本(中文)
+inline const char* nav_event_text(const NavEvent& e) {
+  switch (e.state) {
+    case NavState::Straight: return "直行";
+    case NavState::VeerLeft: return e.urgency == NavUrgency::Warn ? "向左转" : "稍向左";
+    case NavState::VeerRight: return e.urgency == NavUrgency::Warn ? "向右转" : "稍向右";
+    case NavState::Stop: return "停止,前方有障碍";
+    case NavState::CorridorLost: return "未检测到盲道,请小心";
+    case NavState::SensorWarn: return "感知异常,请检查摄像头与模型";
+  }
+  return "?";
+}

@@ -13,6 +13,7 @@
 #include "../dispatcher/dispatcher.h"
 #include "../models/models.h"
 #include "../monitor/monitor.h"
+#include "../nav/nav_stage.h"
 #include "../sink/rga_sink.h"
 #include "../source/mpp_decoder.h"
 #include "../source/uvc_decoder.h"
@@ -55,6 +56,8 @@ struct PipelineConfig {
   // ByteTrack 多目标跟踪(Post 之后、Aggregator 之前的单写者 stage)
   bool track_enable = false;
   track::TrackConfig track;
+  // 盲道导航决策层(yaml nav 段;M1 走廊+转向,M2 障碍)
+  NavConfig nav;
   std::vector<ModelConfig> models;
 
   // yaml 顶层并入本配置:同名字段只有"CLI 未显式指定"时才被 yaml 覆盖。
@@ -98,6 +101,7 @@ class Pipeline {
   sched::PostExecutor post_{mon_, nullptr};
   std::unique_ptr<FrameSource> src_;
   RgaSink rga_sink_;
+  NavStage nav_;
   std::thread decode_th_;
   std::thread track_th_;
   std::atomic<bool> running_{false};

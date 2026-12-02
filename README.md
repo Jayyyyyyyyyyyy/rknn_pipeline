@@ -5,6 +5,7 @@ MP4 或 UVC 摄像头 → MPP 硬解(NV12 dma-buf)→ FrameDispatcher → RGA le
 
 ## 版本
 
+- **v2.4.0** — 盲道导航 M1:seg 类别图走廊行扫描(k-of-n)+ 时间基滞回决策状态机(直行/转向/丢失/停止/感知告警),中文终端播报 + overlay 顶部 ASCII 横幅;新增 `test_nav` 单测;修复 `Frame` 拷贝赋值丢失 `t_capture_ns`(深度结果过期判定此前从未生效)。
 - **v2.3.0** — 深度测距:新增 `kind: depth` 深度图模型(FP16 输出),聚合阶段给检测框填框内深度众数距离(米),标签显示 `类别 置信度% 距离m`;新增 `test_depth` 单测;sink 改为逐帧编码且封装时指定源帧率(修复输出视频时长与源不一致)。
 - **v2.2.0** — ByteTrack 多目标跟踪(Post 后单写者 stage,检测框分配 track_id);双段式标签(左上 `类别 置信度%` 白字 + 右下 `#id` 黄字);匹配器/Kalman 三处数学修复(详见 commit)。
 - **v2.1.1** — 检测框标签(类别名+置信度,FreeType 字形缓存画进 overlay 层)。
@@ -26,11 +27,12 @@ src/
   scheduler/  RGA / NPU / Post 执行器
   postprocess/yolo26_post / seg_post(复用 M0,含 NEON argmax)
   track/      ByteTrack 跟踪(每模型一个 tracker,单写者线程)
+  nav/        盲道导航(走廊扫描 / 决策状态机 / 横幅与播报)
   aggregator/ LATEST / WINDOW
   sink/       RGA 合成(小图 mask 放大 + blend) + MPP 硬编 → ffmpeg 封装
   monitor/    TraceRecord / SPSC ring / Monitor 线程
 tools/build_board.sh        板上编译
-tests/                      M0 单测(test_post / test_seg / test_track / test_depth)
+tests/                      M0 单测(test_post / test_seg / test_track / test_depth / test_nav)
 third_party/                rknn_api / librga 头
 ```
 
@@ -141,6 +143,33 @@ Post 阶段转成 uint16 厘米图(0 = 无效)并带上该模型的 letterbox。
 ```
 
 单测:`test_depth`(均匀深度 / letterbox 映射 / 众数 vs 均值 / 无效值 / 大框采样上限)。
+
+## 盲道导航(M1)
+
+`nav.enable: true` 时,decode_loop 在有结果更新的帧上内联跑决策层(纯 CPU,<0.2ms):
+取 seg 模型类别图(只扫 letterbox 内容区,排除 padding),从画面中部到底部采 10 行,
+按 `path_class` 找走廊中心线;最近 `rows` 个采样行至少 `min` 行命中才算走廊存在。
+偏移量(帧宽归一化)过 EMA 后双阈值判直行/稍偏/强偏;走廊丢失、近距阻挡、感知无效
+都走时间基滞回(进入快/退出慢,与帧率无关)。事件(中文)打到 stdout,overlay 顶部
+居中显示 ASCII 横幅(`GO STRAIGHT` / `KEEP LEFT` / `KEEP RIGHT` / `STOP` / `NO PATH`)。
+
+```yaml
+nav:
+  enable: true
+  model: seg              # 用哪个 seg 模型的类别图
+  path_class: 0           # 盲道类别 id(可行道路)
+  rows: {top: 0.50, bottom: 1.00}     # 采样行带(眼镜相机前视,近场从画面中部起)
+  corridor_check: {rows: 3, min: 2}   # k-of-n 走廊存在判定
+  offset: {deadband: 0.008, strong: 0.023, ema: 0.35}
+  hysteresis: {lost_enter_ms: 500, lost_exit_ms: 300, stop_enter_ms: 200, stop_exit_ms: 600}
+  announce: {min_interval_ms: 1800, stop_repeat_ms: 3000, invalid_warn_ms: 2000}
+```
+
+M1 只做走廊+转向;`stop_dist_m` / `stop_block_ratio` 已预留,M2 用空格子深度融合
+障碍物(侧向 + 占道比例)触发 STOP,避障路线与 LK 光流稳像在后续里程碑。
+
+单测:`test_nav`(扫描中心/偏移、letterbox 映射、k-of-n、转向分级、丢失/停止滞回、
+感知告警、防抖、播报节流)。
 
 ## 已知约束
 

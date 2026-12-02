@@ -69,6 +69,19 @@ track:                # ByteTrack 多目标跟踪(Post 后单写者 stage,给检
   min_area: 100       # 最小框面积(像素,过滤噪声)
   class_gate: true    # 类别门控(不同类别绝不互配)
 
+nav:                  # 盲道导航决策层(M1:走廊扫描 + 转向/丢失/停止状态机 + overlay 横幅)
+  enable: true
+  model: seg          # 用哪个 seg 模型的类别图
+  path_class: 0       # 盲道类别 id(可行道路)
+  rows: {top: 0.50, bottom: 1.00}      # 采样行带(原图归一化 y,底部=1.0)
+  corridor_check: {rows: 3, min: 2}    # 最近 3 行至少 2 行命中才算走廊存在
+  offset: {deadband: 0.008, strong: 0.023, ema: 0.35}  # 帧宽归一化转向阈值
+  hysteresis: {lost_enter_ms: 500, lost_exit_ms: 300, stop_enter_ms: 200, stop_exit_ms: 600}
+  announce: {min_interval_ms: 1800, stop_repeat_ms: 3000, invalid_warn_ms: 2000}
+  stop_dist_m: 1.5            # M2:障碍距离 <= 此值且挡路 -> STOP
+  stop_block_ratio: 0.5       # M2:障碍占走廊宽 >= 此比例视为挡路
+  max_result_age_ms: 1000     # seg 结果超过此时长未更新 -> 感知无效
+
 monitor:
   period_ms: 1000
   console: true

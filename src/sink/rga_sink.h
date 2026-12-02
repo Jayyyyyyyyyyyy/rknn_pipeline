@@ -166,18 +166,26 @@ class RgaSink {
         rgba_mask_small(sv, seg_res->data.mask.data(), seg_res->data.mask_w,
                         lb.pad_x, lb.pad_y, 0, 225);
       }
-      if (has_det) {
+      // nav 横幅和 det 框/标签同属 ov_ 层:任一存在就整层重画
+      const bool has_nav = !nav_text_.empty() && tc_ != nullptr;
+      if (has_det || has_nav) {
         memset(ov_.data(), 0, ov_.size());
         RgbaView view{ov_.data(), w_, h_, w_};
-        for (auto& kv : j.by_model) {
-          if (kv.second.kind != ModelKind::Segmentation && kv.second.kind != ModelKind::Depth) {
-            rgba_draw_dets(view, kv.second.data.dets, 0.25f);
-            if (label_en_ && tc_)
-              rgba_draw_labels(view, kv.second.data.dets, *tc_, kv.second.data.classes);
+        if (has_det) {
+          for (auto& kv : j.by_model) {
+            if (kv.second.kind != ModelKind::Segmentation && kv.second.kind != ModelKind::Depth) {
+              rgba_draw_dets(view, kv.second.data.dets, 0.25f);
+              if (label_en_ && tc_)
+                rgba_draw_labels(view, kv.second.data.dets, *tc_, kv.second.data.classes);
+            }
           }
         }
+        if (has_nav) {
+          const int lw = tc_->label_w(nav_text_.c_str(), 0);
+          tc_->draw_label(view, (w_ - lw) / 2, 16, nav_text_.c_str(), 0);
+        }
       }
-      has_det_ = has_det;
+      has_det_ = has_det || has_nav;
       has_seg_ = seg_res != nullptr;
     }
     const int64_t t1 = now_ns();
@@ -297,6 +305,9 @@ class RgaSink {
     if (!en) { tc_.reset(); }
   }
 
+  // 导航状态横幅(顶部居中;空串 = 不画)。overlay 字库仅 ASCII,勿传中文。
+  void set_nav_text(std::string t) { nav_text_ = std::move(t); }
+
  private:
   static bool OK(IM_STATUS s) { return s == IM_STATUS_NOERROR || s == IM_STATUS_SUCCESS; }
 
@@ -386,6 +397,7 @@ class RgaSink {
   int w_ = 0, h_ = 0, ws_ = 0, hs_ = 0;
   double fps_ = 30.0;  // 封装 mp4 用(裸流无时间戳)
   bool has_det_ = false, has_seg_ = false;  // 上一帧 overlay 是否有对应图层
+  std::string nav_text_;                    // 导航横幅(ASCII)
   DmaBuffer out_;
   rga_buffer_handle_t out_handle_ = 0;
   DmaBuffer nv12_out_;

@@ -64,6 +64,38 @@ bool Pipeline::load_yaml(const std::string& path, std::string* err) {
     cfg_.track.min_area = m->float_("min_area", cfg_.track.min_area);
     cfg_.track.class_gate = m->bool_("class_gate", cfg_.track.class_gate);
   }
+  if (auto m = root->get("nav")) {
+    cfg_.nav.enable = m->bool_("enable", cfg_.nav.enable);
+    cfg_.nav.model = m->str("model", cfg_.nav.model);
+    cfg_.nav.path_class = m->int_("path_class", cfg_.nav.path_class);
+    if (auto r = m->get("rows")) {
+      cfg_.nav.row_top = r->float_("top", cfg_.nav.row_top);
+      cfg_.nav.row_bottom = r->float_("bottom", cfg_.nav.row_bottom);
+    }
+    if (auto c = m->get("corridor_check")) {
+      cfg_.nav.check_rows = c->int_("rows", cfg_.nav.check_rows);
+      cfg_.nav.check_min = c->int_("min", cfg_.nav.check_min);
+    }
+    if (auto o = m->get("offset")) {
+      cfg_.nav.deadband = o->float_("deadband", cfg_.nav.deadband);
+      cfg_.nav.strong = o->float_("strong", cfg_.nav.strong);
+      cfg_.nav.ema_alpha = o->float_("ema", cfg_.nav.ema_alpha);
+    }
+    if (auto h = m->get("hysteresis")) {
+      cfg_.nav.lost_enter_ms = h->int_("lost_enter_ms", cfg_.nav.lost_enter_ms);
+      cfg_.nav.lost_exit_ms = h->int_("lost_exit_ms", cfg_.nav.lost_exit_ms);
+      cfg_.nav.stop_enter_ms = h->int_("stop_enter_ms", cfg_.nav.stop_enter_ms);
+      cfg_.nav.stop_exit_ms = h->int_("stop_exit_ms", cfg_.nav.stop_exit_ms);
+    }
+    if (auto a = m->get("announce")) {
+      cfg_.nav.event_min_interval_ms = a->int_("min_interval_ms", cfg_.nav.event_min_interval_ms);
+      cfg_.nav.stop_repeat_ms = a->int_("stop_repeat_ms", cfg_.nav.stop_repeat_ms);
+      cfg_.nav.invalid_warn_ms = a->int_("invalid_warn_ms", cfg_.nav.invalid_warn_ms);
+    }
+    cfg_.nav.stop_dist_m = m->float_("stop_dist_m", cfg_.nav.stop_dist_m);
+    cfg_.nav.stop_block_ratio = m->float_("stop_block_ratio", cfg_.nav.stop_block_ratio);
+    cfg_.nav.max_result_age_ms = m->int_("max_result_age_ms", cfg_.nav.max_result_age_ms);
+  }
   if (auto list = root->get("models")) {
     cfg_.models.clear();
     uint32_t id = 0;
@@ -124,6 +156,27 @@ bool Pipeline::setup(std::string* err) {
     return false;
   }
   if (!load_model_sessions(err)) return false;
+
+  if (cfg_.nav.enable) {
+    bool found = false;
+    for (auto& m : cfg_.models) {
+      if (m.kind != ModelKind::Segmentation) continue;
+      if (!cfg_.nav.model.empty() && m.name != cfg_.nav.model) continue;
+      cfg_.nav.model = m.name;
+      found = true;
+      break;
+    }
+    if (!found) {
+      if (err)
+        *err = "nav: 没有可用的 seg 模型(" +
+               std::string(cfg_.nav.model.empty() ? "任意" : cfg_.nav.model) + ")";
+      return false;
+    }
+    if (!nav_.setup(cfg_.nav, err)) return false;
+    LOGI("[nav] 开启: model=%s path_class=%d rows=%.2f~%.2f deadband=%.3f strong=%.3f\n",
+         cfg_.nav.model.c_str(), cfg_.nav.path_class, cfg_.nav.row_top, cfg_.nav.row_bottom,
+         cfg_.nav.deadband, cfg_.nav.strong);
+  }
 
   // 解帧源:/dev/video* = UVC 摄像头(MJPG 采集 + MPP 硬解),否则 MP4 文件
   if (!cfg_.video.empty()) {
@@ -255,6 +308,23 @@ void Pipeline::decode_loop() {
     const bool want_out = !cfg_.out_mp4.empty() || !cfg_.rtsp_url.empty();
     if (want_out) keep = f;
     disp_.dispatch(f);  // 内部会 release 解码线程那份;subs 各持一份
+    // 聚合快照:出图或 nav 任一开启都需要
+    bool changed = false;
+    if (want_out || cfg_.nav.enable) changed = agg_.latest_if_newer(last_ver, draw);
+    if (changed) annotate_depth(draw);  // 框内深度众数 -> Det::dist(米)
+    if (cfg_.nav.enable) {
+      NavEvent ev;
+      if (nav_.update(draw, src_->width(), src_->height(), now_ns() / 1000, &ev)) {
+        if (ev.dist_m >= 0.f)
+          LOGI("[nav] %s (state=%s side=%s offset=%+.3f urg=%s dist=%.1fm frame=%lld)\n",
+               nav_event_text(ev), nav_state_name(ev.state), nav_side_name(ev.side),
+               ev.offset_norm, nav_urgency_name(ev.urgency), ev.dist_m, (long long)ev.frame_seq);
+        else
+          LOGI("[nav] %s (state=%s side=%s offset=%+.3f urg=%s frame=%lld)\n",
+               nav_event_text(ev), nav_state_name(ev.state), nav_side_name(ev.side),
+               ev.offset_norm, nav_urgency_name(ev.urgency), (long long)ev.frame_seq);
+      }
+    }
     if (want_out) {
       if (!sink_ready) {
         sink_ready = true;
@@ -280,8 +350,8 @@ void Pipeline::decode_loop() {
         LOGI("[sink] overlay 走 RGA 合成 + MPP 硬编\n");
       }
       // 逐帧编码:输出视频与源等长;结果更新时才重画 overlay(没更新沿用上一帧)
-      const bool changed = agg_.latest_if_newer(last_ver, draw);
-      if (changed) annotate_depth(draw);  // 框内深度众数 -> Det::dist(米)
+      rga_sink_.set_nav_text(cfg_.nav.enable ? std::string(nav_banner_text(nav_.display_state()))
+                                             : std::string());
       rga_sink_.write(keep, draw, changed);
       keep.release();
     }
