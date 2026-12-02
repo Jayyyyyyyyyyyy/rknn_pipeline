@@ -6,6 +6,7 @@
 
 #include "decision.h"
 #include "nav_types.h"
+#include "obstacle_fuse.h"
 #include "path_scan.h"
 #include "../core/types.h"  // JoinedFrame / Result / ModelKind
 
@@ -47,8 +48,17 @@ class NavStage {
       perc_.corridor_found = s.corridor_found;
       perc_.offset_norm = s.offset_norm;
       perc_.width_norm = s.width_norm;
+      // M2:障碍融合(Det::dist 由 annotate_depth 在聚合后填入)
+      scratch_.clear();
+      for (auto& kv : j.by_model) {
+        const Result& dres = kv.second;
+        if (!dres.ok || dres.kind == ModelKind::Segmentation || dres.kind == ModelKind::Depth)
+          continue;
+        scratch_.insert(scratch_.end(), dres.data.dets.begin(), dres.data.dets.end());
+      }
+      perc_.obstacle_count = nav_fuse_obstacles(v, cfg_.path_class, scratch_, s,
+                                                cfg_.obstacle_side_thresh, perc_.obstacles, 4);
     }
-    // M2:obstacles 由深度/det 融合填充
     return dec_->update(perc_, ev);
   }
 
@@ -70,4 +80,5 @@ class NavStage {
   NavConfig cfg_;
   std::unique_ptr<NavDecision> dec_;
   NavPerception perc_;
+  std::vector<Det> scratch_;  // 多模型 det 合并缓冲(复用,避免每帧分配)
 };

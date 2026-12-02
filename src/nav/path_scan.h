@@ -32,6 +32,64 @@ struct PathMaskView {
   Letterbox lb{};  // 原图 -> mask 坐标;缺省(sx<=0)按同尺寸直取
 };
 
+// letterbox 内容区(mask 坐标)与原图缩放系数;扫描一律限制在内容区内
+struct PathMaskBounds {
+  float sx = 1.f, sy = 1.f;
+  int src_w = 0, src_h = 0;
+  int cx0 = 0, cx1 = -1, cy0 = 0, cy1 = -1;
+  bool ok() const { return cx1 >= cx0 && cy1 >= cy0 && src_w > 0 && src_h > 0; }
+};
+
+inline PathMaskBounds nav_mask_bounds(const PathMaskView& v) {
+  PathMaskBounds b;
+  b.sx = v.lb.sx > 0.f ? v.lb.sx : 1.f;
+  b.sy = v.lb.sy > 0.f ? v.lb.sy : 1.f;
+  b.src_w = v.lb.src_w > 0 ? v.lb.src_w : v.w;
+  b.src_h = v.lb.src_h > 0 ? v.lb.src_h : v.h;
+  b.cx0 = std::max(0, v.lb.pad_x);
+  b.cx1 = std::min(v.w - 1, v.lb.pad_x + (int)std::lround(b.src_w * b.sx) - 1);
+  b.cy0 = std::max(0, v.lb.pad_y);
+  b.cy1 = std::min(v.h - 1, v.lb.pad_y + (int)std::lround(b.src_h * b.sy) - 1);
+  return b;
+}
+
+// 任意归一化 y 处的走廊水平区间(原图归一化 x);障碍底边行被障碍自身像素
+// 遮挡(该行扫不到道路类)时向上探相邻行,最多 kProbeRows 行
+struct PathRowSpan {
+  bool found = false;
+  float lo_norm = 0.f, hi_norm = 0.f;
+  float center_norm() const { return (lo_norm + hi_norm) * 0.5f; }
+  float width_norm() const { return hi_norm - lo_norm; }
+};
+
+inline PathRowSpan nav_row_span(const PathMaskView& v, int path_class, float y_norm) {
+  PathRowSpan out;
+  if (!v.mask || v.w <= 0 || v.h <= 0) return out;
+  const PathMaskBounds b = nav_mask_bounds(v);
+  if (!b.ok()) return out;
+  constexpr int kProbeRows = 8;
+  const uint8_t cls = (uint8_t)std::clamp(path_class, 0, 255);
+  const int my0 = std::clamp(
+      (int)std::lround(std::clamp(y_norm, 0.f, 1.f) * b.src_h * b.sy + v.lb.pad_y), b.cy0, b.cy1);
+  for (int d = 0; d <= kProbeRows; ++d) {
+    const int my = my0 - d;
+    if (my < b.cy0) break;
+    const uint8_t* row = v.mask + (size_t)my * v.w;
+    int lo = -1, hi = -1;
+    for (int x = b.cx0; x <= b.cx1; ++x)
+      if (row[x] == cls) {
+        if (lo < 0) lo = x;
+        hi = x;
+      }
+    if (lo < 0) continue;
+    out.found = true;
+    out.lo_norm = ((lo - v.lb.pad_x) / b.sx) / b.src_w;
+    out.hi_norm = ((hi - v.lb.pad_x) / b.sx) / b.src_w;
+    return out;
+  }
+  return out;
+}
+
 struct PathScanResult {
   bool corridor_found = false;
   int rows_valid = 0;
@@ -46,16 +104,8 @@ inline PathScanResult nav_scan_path(const PathMaskView& v, int path_class, float
   PathScanResult out;
   if (!v.mask || v.w <= 0 || v.h <= 0) return out;
 
-  const float sx = v.lb.sx > 0.f ? v.lb.sx : 1.f;
-  const float sy = v.lb.sy > 0.f ? v.lb.sy : 1.f;
-  const int src_w = v.lb.src_w > 0 ? v.lb.src_w : v.w;
-  const int src_h = v.lb.src_h > 0 ? v.lb.src_h : v.h;
-  // 内容区(排除 letterbox padding)
-  const int cx0 = std::max(0, v.lb.pad_x);
-  const int cx1 = std::min(v.w - 1, v.lb.pad_x + (int)std::lround(src_w * sx) - 1);
-  const int cy0 = std::max(0, v.lb.pad_y);
-  const int cy1 = std::min(v.h - 1, v.lb.pad_y + (int)std::lround(src_h * sy) - 1);
-  if (cx1 <= cx0 || cy1 <= cy0) return out;
+  const PathMaskBounds b = nav_mask_bounds(v);
+  if (!b.ok()) return out;
 
   const uint8_t cls = (uint8_t)std::clamp(path_class, 0, 255);
   int lo[kSamples], hi[kSamples];
@@ -63,18 +113,18 @@ inline PathScanResult nav_scan_path(const PathMaskView& v, int path_class, float
   for (int i = 0; i < kSamples; ++i) {
     const float t = (float)i / (kSamples - 1);
     const float yn = std::clamp(row_bottom + (row_top - row_bottom) * t, 0.f, 1.f);
-    const int my = std::clamp((int)std::lround(yn * src_h * sy + v.lb.pad_y), cy0, cy1);
+    const int my = std::clamp((int)std::lround(yn * b.src_h * b.sy + v.lb.pad_y), b.cy0, b.cy1);
     const uint8_t* row = v.mask + (size_t)my * v.w;
-    int a = -1, b = -1;
-    for (int x = cx0; x <= cx1; ++x)
+    int a = -1, bb = -1;
+    for (int x = b.cx0; x <= b.cx1; ++x)
       if (row[x] == cls) {
         if (a < 0) a = x;
-        b = x;
+        bb = x;
       }
     if (a >= 0) {
       ok[i] = true;
       lo[i] = a;
-      hi[i] = b;
+      hi[i] = bb;
     }
   }
 
@@ -90,9 +140,9 @@ inline PathScanResult nav_scan_path(const PathMaskView& v, int path_class, float
   out.rows_valid = total_valid;
   if (valid_cnt < std::clamp(check_min, 1, nchk) || near < 0) return out;
 
-  const float cx_src = ((lo[near] + hi[near]) * 0.5f - v.lb.pad_x) / sx;  // 原图像素
-  out.offset_norm = cx_src / (float)src_w - 0.5f;
-  out.width_norm = (hi[near] - lo[near] + 1) / sx / (float)src_w;
+  const float cx_src = ((lo[near] + hi[near]) * 0.5f - v.lb.pad_x) / b.sx;  // 原图像素
+  out.offset_norm = cx_src / (float)b.src_w - 0.5f;
+  out.width_norm = (hi[near] - lo[near] + 1) / b.sx / (float)b.src_w;
   out.corridor_found = true;
   out.near_row = near;
   return out;

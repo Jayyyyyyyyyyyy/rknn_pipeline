@@ -107,6 +107,7 @@ class NavDecision {
       if (blocker) {
         cls = blocker->cls;
         dist = blocker->dist_m;
+        new_side = blocker->side;  // 供播报区分左/右/正前方
       }
     } else if (std::fabs(ema_offset_) < cfg_.deadband) {
       new_state = NavState::Straight;
@@ -122,13 +123,15 @@ class NavDecision {
     state_ = new_state;
 
     // ── 事件:状态变化 / STOP 周期重播 / 全局节流 ──
+    // STOP 的类别变化只在"确实有 blocker"时算事件:滞回退出期 blocker 已消失,
+    // 此时 cls 跳变(多目标交替/清空)不代表新障碍,不应重播。
     const bool changed =
         new_state != last_emitted_state_ ||
-        (new_state == NavState::Stop && cls != last_emitted_cls_) ||
+        (new_state == NavState::Stop && blocker && cls != last_emitted_cls_) ||
         ((new_state == NavState::VeerLeft || new_state == NavState::VeerRight) &&
          new_side != last_emitted_side_);
     bool stop_repeat = false;
-    if (!changed && new_state == NavState::Stop && cfg_.stop_repeat_ms > 0 &&
+    if (!changed && new_state == NavState::Stop && blocker && cfg_.stop_repeat_ms > 0 &&
         last_stop_emit_us_ != 0 &&
         p.t_us - last_stop_emit_us_ >= ms_to_us(cfg_.stop_repeat_ms))
       stop_repeat = true;

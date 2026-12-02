@@ -5,6 +5,7 @@ MP4 或 UVC 摄像头 → MPP 硬解(NV12 dma-buf)→ FrameDispatcher → RGA le
 
 ## 版本
 
+- **v2.5.0** — 盲道导航 M2:空格子深度融合检测障碍(障碍底边行的走廊区间、侧向 ±8% 帧宽、占道比 block_ratio),近距(默认 ≤4m)正前方或横断走廊的障碍触发 STOP(CRITICAL),播报区分前/左/右;`test_nav` 增加障碍融合与 STOP 闭环用例。
 - **v2.4.0** — 盲道导航 M1:seg 类别图走廊行扫描(k-of-n)+ 时间基滞回决策状态机(直行/转向/丢失/停止/感知告警),中文终端播报 + overlay 顶部 ASCII 横幅;新增 `test_nav` 单测;修复 `Frame` 拷贝赋值丢失 `t_capture_ns`(深度结果过期判定此前从未生效)。
 - **v2.3.0** — 深度测距:新增 `kind: depth` 深度图模型(FP16 输出),聚合阶段给检测框填框内深度众数距离(米),标签显示 `类别 置信度% 距离m`;新增 `test_depth` 单测;sink 改为逐帧编码且封装时指定源帧率(修复输出视频时长与源不一致)。
 - **v2.2.0** — ByteTrack 多目标跟踪(Post 后单写者 stage,检测框分配 track_id);双段式标签(左上 `类别 置信度%` 白字 + 右下 `#id` 黄字);匹配器/Kalman 三处数学修复(详见 commit)。
@@ -144,7 +145,7 @@ Post 阶段转成 uint16 厘米图(0 = 无效)并带上该模型的 letterbox。
 
 单测:`test_depth`(均匀深度 / letterbox 映射 / 众数 vs 均值 / 无效值 / 大框采样上限)。
 
-## 盲道导航(M1)
+## 盲道导航(M1/M2)
 
 `nav.enable: true` 时,decode_loop 在有结果更新的帧上内联跑决策层(纯 CPU,<0.2ms):
 取 seg 模型类别图(只扫 letterbox 内容区,排除 padding),从画面中部到底部采 10 行,
@@ -152,6 +153,13 @@ Post 阶段转成 uint16 厘米图(0 = 无效)并带上该模型的 letterbox。
 偏移量(帧宽归一化)过 EMA 后双阈值判直行/稍偏/强偏;走廊丢失、近距阻挡、感知无效
 都走时间基滞回(进入快/退出慢,与帧率无关)。事件(中文)打到 stdout,overlay 顶部
 居中显示 ASCII 横幅(`GO STRAIGHT` / `KEEP LEFT` / `KEEP RIGHT` / `STOP` / `NO PATH`)。
+
+M2 障碍融合(`obstacle_fuse.h`):各检测模型的框(pose 关键点跳过)按底边行映射进
+走廊类别图,取该行走廊区间(被障碍自身像素遮挡时向上探 8 行),算侧向
+(bbox 中心相对走廊中心,±`obstacle_side_thresh` 帧宽内算正前方)与占道比
+(`block_ratio` = bbox 与走廊交叠宽 / 走廊宽)。距离取 depth 模型的 `Det::dist`(米),
+按近→远保留最多 4 个。`dist ≤ stop_dist_m` 且(正前方 或 `block_ratio ≥ stop_block_ratio`)
+→ STOP,播报区分前方/左侧/右侧。
 
 ```yaml
 nav:
@@ -163,13 +171,15 @@ nav:
   offset: {deadband: 0.008, strong: 0.023, ema: 0.35}
   hysteresis: {lost_enter_ms: 500, lost_exit_ms: 300, stop_enter_ms: 200, stop_exit_ms: 600}
   announce: {min_interval_ms: 1800, stop_repeat_ms: 3000, invalid_warn_ms: 2000}
+  stop_dist_m: 4.0          # 障碍距离 <= 此值且挡路 -> STOP(起步 4m,联调校准)
+  stop_block_ratio: 0.5     # 障碍占走廊宽 >= 此比例视为挡路(宽障碍横断)
+  obstacle_side_thresh: 0.08  # |障碍中心-走廊中心| <= 帧宽*此值 -> 正前方
 ```
 
-M1 只做走廊+转向;`stop_dist_m` / `stop_block_ratio` 已预留,M2 用空格子深度融合
-障碍物(侧向 + 占道比例)触发 STOP,避障路线与 LK 光流稳像在后续里程碑。
+绕行路线建议(避开挡路侧的方向指引)与 LK 光流稳像在后续里程碑。
 
-单测:`test_nav`(扫描中心/偏移、letterbox 映射、k-of-n、转向分级、丢失/停止滞回、
-感知告警、防抖、播报节流)。
+单测:`test_nav`(扫描中心/偏移、letterbox 映射、k-of-n、障碍融合侧向+占道比+STOP 闭环、
+转向分级、丢失/停止滞回、感知告警、防抖、播报节流)。
 
 ## 已知约束
 

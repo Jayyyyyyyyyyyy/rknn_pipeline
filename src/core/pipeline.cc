@@ -94,6 +94,8 @@ bool Pipeline::load_yaml(const std::string& path, std::string* err) {
     }
     cfg_.nav.stop_dist_m = m->float_("stop_dist_m", cfg_.nav.stop_dist_m);
     cfg_.nav.stop_block_ratio = m->float_("stop_block_ratio", cfg_.nav.stop_block_ratio);
+    cfg_.nav.obstacle_side_thresh =
+        m->float_("obstacle_side_thresh", cfg_.nav.obstacle_side_thresh);
     cfg_.nav.max_result_age_ms = m->int_("max_result_age_ms", cfg_.nav.max_result_age_ms);
   }
   if (auto list = root->get("models")) {

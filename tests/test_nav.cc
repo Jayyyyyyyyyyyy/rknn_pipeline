@@ -1,6 +1,6 @@
-// nav 单测:走廊行扫描(letterbox/k-of-n/内容区裁剪) + 决策状态机
-// (双阈值/时间基滞回/STOP 仲裁/告警/节流/不抖动)。
-// 全部 header-only(nav_types/path_scan/decision),x86 免链接直接跑。
+// nav 单测:走廊行扫描(letterbox/k-of-n/内容区裁剪) + 障碍融合(侧向/占道比)
+// + 决策状态机(双阈值/时间基滞回/STOP 仲裁/告警/节流/不抖动)。
+// 全部 header-only(nav_types/path_scan/obstacle_fuse/decision),x86 免链接直接跑。
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -9,6 +9,7 @@
 
 #include "decision.h"
 #include "nav_types.h"
+#include "obstacle_fuse.h"
 #include "path_scan.h"
 
 #define CHECK(cond) do { if (!(cond)) { std::fprintf(stderr, "FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond); std::exit(1); } } while (0)
@@ -303,6 +304,102 @@ static void test_decision_throttle() {
   CHECK(!suppressed || d.state() == NavState::Straight);
 }
 
+// ── 10) 障碍底边行的走廊区间(任意 y;底边被遮挡时向上探) ──
+static void test_row_span() {
+  std::vector<uint8_t> m(200 * 200, 2);
+  fill_rect(m, 200, 80, 0, 120, 199, 1);
+  auto v = id_view(m, 200, 200);
+  auto s = nav_row_span(v, 1, 0.8f);
+  CHECK(s.found);
+  CHECK(near(s.lo_norm, 80.f / 200.f) && near(s.hi_norm, 120.f / 200.f));
+  CHECK(near(s.center_norm(), 0.5f));
+  CHECK(near(s.width_norm(), 40.f / 200.f));
+
+  // 底边行被障碍自身像素遮挡(连续 6 行无道路类)-> 向上探到可见行
+  std::vector<uint8_t> mo = m;
+  fill_rect(mo, 200, 0, 194, 199, 199, 2);
+  auto vo = id_view(mo, 200, 200);
+  auto so = nav_row_span(vo, 1, 1.0f);
+  CHECK(so.found);
+  CHECK(near(so.center_norm(), 0.5f));
+}
+
+static Det mk_det(float x1, float y1, float x2, float y2, float dist, int cls) {
+  Det d{};
+  d.x1 = x1;
+  d.y1 = y1;
+  d.x2 = x2;
+  d.y2 = y2;
+  d.score = 0.9f;
+  d.cls = cls;
+  d.dist = dist;
+  return d;
+}
+
+// ── 11) 障碍融合:侧向 / block_ratio / 深度排序 / 过滤 / pose 跳过 ──
+static void test_fuse_obstacles() {
+  std::vector<uint8_t> m(200 * 200, 2);
+  fill_rect(m, 200, 60, 0, 140, 199, 1);  // 走廊 x=60..140
+  auto v = id_view(m, 200, 200);
+  auto scan = nav_scan_path(v, 1, 0.5f, 1.0f, 3, 2);
+  CHECK(scan.corridor_found);
+
+  std::vector<Det> dets;
+  dets.push_back(mk_det(80, 150, 120, 195, 1.2f, 1));   // 正前方,block=(0.6-0.4)/0.4
+  dets.push_back(mk_det(150, 150, 190, 195, 1.4f, 2));  // 右侧贴边,无交叠 -> 过滤
+  dets.push_back(mk_det(20, 150, 180, 195, 2.5f, 3));   // 宽障碍横断,block 封顶 1
+  dets.push_back(mk_det(120, 150, 170, 195, 0.9f, 4));  // 右偏但占道 0.25
+  dets.push_back(mk_det(80, 150, 120, 195, -1.f, 5));   // 无深度 -> 排最后
+  dets.push_back(mk_det(80, 150, 120, 195, 1.0f, 6));
+  dets.back().nk = 1;  // pose 关键点框跳过
+
+  NavObstacle obs[4];
+  const int n = nav_fuse_obstacles(v, 1, dets, scan, 0.08f, obs, 4);
+  CHECK(n == 4);
+  CHECK(near(obs[0].dist_m, 0.9f) && obs[0].side == NavSide::Right);
+  CHECK(near(obs[0].block_ratio, 0.25f));
+  CHECK(near(obs[1].dist_m, 1.2f) && obs[1].side == NavSide::Center);
+  CHECK(near(obs[1].block_ratio, 0.5f));
+  CHECK(near(obs[2].dist_m, 2.5f) && obs[2].side == NavSide::Center);
+  CHECK(near(obs[2].block_ratio, 1.f));
+  CHECK(obs[3].dist_m < 0.f && obs[3].side == NavSide::Center);
+
+  // 空探测列表 / 无效视图兜底
+  std::vector<Det> none;
+  CHECK(nav_fuse_obstacles(v, 1, none, scan, 0.08f, obs, 4) == 0);
+}
+
+// ── 12) 融合 -> 决策闭环:正前方 1.2m 触发 STOP;右侧占道 0.25m 不触发 ──
+static void test_fuse_stop_integration() {
+  std::vector<uint8_t> m(200 * 200, 2);
+  fill_rect(m, 200, 60, 0, 140, 199, 1);
+  auto v = id_view(m, 200, 200);
+  auto scan = nav_scan_path(v, 1, 0.5f, 1.0f, 3, 2);
+
+  std::vector<Det> dets;
+  dets.push_back(mk_det(80, 150, 120, 195, 1.2f, 1));
+  NavPerception p = perc(0, 0.f);
+  p.obstacle_count = nav_fuse_obstacles(v, 1, dets, scan, 0.08f, p.obstacles, 4);
+  CHECK(p.obstacle_count == 1);
+  NavDecision d(base_cfg());
+  NavEvent e;
+  bool got = false;
+  for (int i = 0; i < 30 && !got; ++i, p.t_us += 33333) got = d.update(p, &e);
+  CHECK(got && e.state == NavState::Stop && e.urgency == NavUrgency::Critical);
+  CHECK(near(e.dist_m, 1.2f) && e.side == NavSide::Center);
+  CHECK(std::strcmp(nav_event_text(e), "停止,前方有障碍") == 0);
+
+  // 右侧占道 0.25 的近障碍(0.9m):侧向+窄,不满足挡路 -> 不 STOP
+  std::vector<Det> side_only;
+  side_only.push_back(mk_det(120, 150, 170, 195, 0.9f, 2));
+  p = perc(0, 0.f);
+  p.obstacle_count = nav_fuse_obstacles(v, 1, side_only, scan, 0.08f, p.obstacles, 4);
+  CHECK(p.obstacle_count == 1 && p.obstacles[0].side == NavSide::Right);
+  NavDecision d2(base_cfg());
+  for (int i = 0; i < 60; ++i, p.t_us += 33333) CHECK(!d2.update(p, &e));
+  CHECK(d2.state() == NavState::Straight);
+}
+
 int main() {
   test_scan_center_shift();
   test_scan_letterbox();
@@ -313,6 +410,9 @@ int main() {
   test_decision_sensor_warn();
   test_decision_no_flap();
   test_decision_throttle();
+  test_row_span();
+  test_fuse_obstacles();
+  test_fuse_stop_integration();
   std::puts("test_nav OK");
   return 0;
 }

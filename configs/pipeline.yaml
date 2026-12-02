@@ -78,8 +78,9 @@ nav:                  # 盲道导航决策层(M1:走廊扫描 + 转向/丢失/�
   offset: {deadband: 0.008, strong: 0.023, ema: 0.35}  # 帧宽归一化转向阈值
   hysteresis: {lost_enter_ms: 500, lost_exit_ms: 300, stop_enter_ms: 200, stop_exit_ms: 600}
   announce: {min_interval_ms: 1800, stop_repeat_ms: 3000, invalid_warn_ms: 2000}
-  stop_dist_m: 1.5            # M2:障碍距离 <= 此值且挡路 -> STOP
-  stop_block_ratio: 0.5       # M2:障碍占走廊宽 >= 此比例视为挡路
+  stop_dist_m: 4.0            # 障碍距离 <= 此值且挡路 -> STOP(起步 4m,联调校准)
+  stop_block_ratio: 0.5       # 障碍占走廊宽 >= 此比例视为挡路(宽障碍横断)
+  obstacle_side_thresh: 0.08  # |障碍中心-走廊中心| <= 帧宽*此值 -> 正前方
   max_result_age_ms: 1000     # seg 结果超过此时长未更新 -> 感知无效
 
 monitor:

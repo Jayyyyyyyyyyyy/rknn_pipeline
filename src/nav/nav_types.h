@@ -28,9 +28,10 @@ struct NavConfig {
   int stop_repeat_ms = 3000;         // STOP 周期重播(0=关闭)
   int invalid_warn_ms = 2000;        // 感知连续无效超时 -> 一次告警
 
-  // STOP 判据(M2 障碍融合用;M1 无障碍不会触发)
-  float stop_dist_m = 1.5f;
-  float stop_block_ratio = 0.50f;
+  // STOP 判据(M2 障碍融合填充 obstacles)
+  float stop_dist_m = 4.0f;          // 障碍距离 <= 此值才算近距(起步 4m,联调校准)
+  float stop_block_ratio = 0.50f;    // 挡路:正前方 或 占走廊宽 >= 此比例
+  float obstacle_side_thresh = 0.08f;  // |障碍中心-走廊中心| ≤ 帧宽*此值 → 正前方
 
   // seg 结果最大新鲜度(ms),超过视为感知无效
   int max_result_age_ms = 1000;
@@ -55,7 +56,7 @@ struct NavPerception {
   float offset_norm = 0.f;  // 近端中心线相对画面中心(帧宽归一化,右正)
   float width_norm = 0.f;   // 近端走廊宽(帧宽归一化)
   int obstacle_count = 0;
-  NavObstacle obstacles[4];
+  NavObstacle obstacles[4];  // obstacle_fuse.h 填充,按距离近->远
 };
 
 struct NavEvent {
@@ -119,7 +120,10 @@ inline const char* nav_event_text(const NavEvent& e) {
     case NavState::Straight: return "直行";
     case NavState::VeerLeft: return e.urgency == NavUrgency::Warn ? "向左转" : "稍向左";
     case NavState::VeerRight: return e.urgency == NavUrgency::Warn ? "向右转" : "稍向右";
-    case NavState::Stop: return "停止,前方有障碍";
+    case NavState::Stop:
+      if (e.side == NavSide::Left) return "停止,左侧有障碍";
+      if (e.side == NavSide::Right) return "停止,右侧有障碍";
+      return "停止,前方有障碍";
     case NavState::CorridorLost: return "未检测到盲道,请小心";
     case NavState::SensorWarn: return "感知异常,请检查摄像头与模型";
   }
