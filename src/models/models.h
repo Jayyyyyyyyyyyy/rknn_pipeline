@@ -45,6 +45,7 @@ struct ModelSession {
   Yolo26Post post;
   SegPost segp;
   bool is_seg = false;
+  bool is_depth = false;  // 深度图模型:无后处理,post 阶段把 FP16 输出转成厘米图
   bool ready = false;
   std::mutex run_mu;  // 同一 ctx 不能并发 rknn_run
 
@@ -56,9 +57,16 @@ struct ModelSession {
       core_mask = 1 << cfg.reserved_core;  // RKNN_NPU_CORE_0=1
     if (!det->init(cfg.path, core_mask, err)) return false;
     det->check_outputs(err);
-    is_seg = det->metas.size() == 1 && det->metas[0].h == det->in_h && det->metas[0].w == det->in_w &&
-             det->metas[0].c >= 2;
-    if (is_seg) {
+    is_depth = cfg.kind == ModelKind::Depth;
+    is_seg = !is_depth && det->metas.size() == 1 && det->metas[0].h == det->in_h &&
+             det->metas[0].w == det->in_w && det->metas[0].c >= 2;
+    if (is_depth) {
+      if (det->metas.size() != 1 || det->metas[0].c != 1 || det->metas[0].h <= 1 ||
+          det->metas[0].w <= 1) {
+        if (err) *err = "depth 模型输出应为单个 (1,1,H,W) 张量";
+        return false;
+      }
+    } else if (is_seg) {
       if (!segp.setup(det->metas[0], det->in_w, det->in_h, err)) return false;
     } else {
       PostConfig pc;

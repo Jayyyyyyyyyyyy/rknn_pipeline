@@ -14,7 +14,7 @@
 #include "../monitor/trace.h"
 #include "../utils/logging.h"
 
-enum class ModelKind { Detection, Pose, Segmentation, SmallObject };
+enum class ModelKind { Detection, Pose, Segmentation, SmallObject, Depth };
 
 inline int64_t now_ns() {
   using namespace std::chrono;
@@ -27,6 +27,7 @@ inline const char* model_kind_name(ModelKind k) {
     case ModelKind::Pose: return "pose";
     case ModelKind::Segmentation: return "seg";
     case ModelKind::SmallObject: return "small";
+    case ModelKind::Depth: return "depth";
   }
   return "?";
 }
@@ -123,6 +124,10 @@ struct DetResult {
   int num_classes = 0;
   // seg 类别像素数(可选,聚合统计用)
   uint64_t hist[16] = {};
+  // depth:原始深度图(模型输出空间)。值 = 距离×100(厘米),0 = 无效
+  std::vector<uint16_t> depth;
+  int depth_w = 0, depth_h = 0;
+  Letterbox lb;  // depth 模型 letterbox:聚合时把原图框映射进深度图
 };
 
 struct Result {

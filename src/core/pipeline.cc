@@ -3,6 +3,8 @@
 #include <cmath>
 #include <map>
 
+#include "../aggregator/depth_agg.h"
+
 #ifndef LOGI
 #define LOGI(...) std::fprintf(stderr, __VA_ARGS__)
 #endif
@@ -74,6 +76,7 @@ bool Pipeline::load_yaml(const std::string& path, std::string* err) {
       if (kind == "pose") c.kind = ModelKind::Pose;
       else if (kind == "seg" || kind == "segmentation") c.kind = ModelKind::Segmentation;
       else if (kind == "small") c.kind = ModelKind::SmallObject;
+      else if (kind == "depth") c.kind = ModelKind::Depth;
       else c.kind = ModelKind::Detection;
       c.priority = item->int_("priority", 0);
       if (auto t = item->get("trigger")) c.every_n = t->int_("every_n", 1);
@@ -206,6 +209,29 @@ int Pipeline::run() {
   return 0;
 }
 
+// 聚合阶段深度标注:用 depth 结果的深度图给每个检测框填 dist(米)。
+// depth 推理慢(every_n 触发),按"采集时间差"判过期而不是帧号差 ——
+// 丢帧/变速时帧号差不可比;超过 2s 的旧深度不参与测距。
+static void annotate_depth(JoinedFrame& draw) {
+  const Result* dep = nullptr;
+  for (auto& kv : draw.by_model)
+    if (kv.second.kind == ModelKind::Depth && kv.second.ok && !kv.second.data.depth.empty()) {
+      dep = &kv.second;
+      break;
+    }
+  if (!dep) return;
+  const DepthView dv{dep->data.depth.data(), dep->data.depth_w, dep->data.depth_h, dep->data.lb};
+  constexpr int64_t kMaxAgeNs = 2000000000LL;
+  for (auto& kv : draw.by_model) {
+    Result& r = kv.second;
+    if (&r == dep || !r.ok) continue;
+    if (r.t_capture_ns > 0 && dep->t_capture_ns > 0 &&
+        r.t_capture_ns - dep->t_capture_ns > kMaxAgeNs)
+      continue;
+    for (auto& d : r.data.dets) d.dist = box_depth_meters(dv, d.x1, d.y1, d.x2, d.y2);
+  }
+}
+
 void Pipeline::decode_loop() {
   ThreadPool::pin_cpu(cfg_.cpu_a55[0]);
   long sent = 0;
@@ -253,10 +279,10 @@ void Pipeline::decode_loop() {
         }
         LOGI("[sink] overlay 走 RGA 合成 + MPP 硬编\n");
       }
-      // latest 模式:只有结果更新才重画
-      if (agg_.latest_if_newer(last_ver, draw)) {
-        rga_sink_.write(keep, draw);
-      }
+      // 逐帧编码:输出视频与源等长;结果更新时才重画 overlay(没更新沿用上一帧)
+      const bool changed = agg_.latest_if_newer(last_ver, draw);
+      if (changed) annotate_depth(draw);  // 框内深度众数 -> Det::dist(米)
+      rga_sink_.write(keep, draw, changed);
       keep.release();
     }
     ++sent;

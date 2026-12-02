@@ -46,6 +46,7 @@ struct Det {
   float x1, y1, x2, y2, score;
   int cls;
   int tid = -1;                               // ByteTrack 轨迹 id(track 关闭/未匹配 = -1)
+  float dist = -1.f;                          // 深度测距(米,聚合阶段填);<0 = 未知
   int nk = 0;                                 // 关键点个数(检测模型为 0)
   float kx[kMaxKpts] = {}, ky[kMaxKpts] = {}, kv[kMaxKpts] = {};  // 原图坐标 + 可见度(sigmoid 后)
 };

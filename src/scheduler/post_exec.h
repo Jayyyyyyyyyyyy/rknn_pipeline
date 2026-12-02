@@ -2,6 +2,7 @@
 // 后处理执行器:每模型独立队列 + 加权轮询,防止分割把检测饿死。
 // 输出 Result 到 Aggregator。
 #include <atomic>
+#include <cmath>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -82,6 +83,29 @@ class PostExecutor {
 
   bool run_post(ModelSession& s, DetResult& out) {
     const auto& outs = s.snap();  // 锁内快照,不被下一帧覆盖
+    if (s.is_depth) {
+      // FP16 浮点深度(米) -> uint16 厘米(0 无效),按行跨度读取;
+      // letterbox 一并带上,聚合阶段把原图框映射进深度图
+      if (outs.empty() || !outs[0].data) return false;
+      const QTensor& t = outs[0];
+      const int w = t.w, h = t.h, ws = t.w_stride > 0 ? t.w_stride : t.w;
+      if (w <= 0 || h <= 0) return false;
+      out.depth.resize((size_t)w * h);
+      out.depth_w = w;
+      out.depth_h = h;
+      for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+          float v = qtensor_read(t, (size_t)y * ws + x);
+          uint16_t q = 0;
+          if (std::isfinite(v) && v > 0.f) {
+            v = v * 100.f + 0.5f;
+            q = (uint16_t)(v > 65535.f ? 65535.f : v);
+          }
+          out.depth[(size_t)y * w + x] = q;
+        }
+      out.lb = s.rga ? s.rga->info() : Letterbox{};
+      return true;
+    }
     if (s.is_seg) {
       out.mask.assign((size_t)s.segp.width() * s.segp.height(), 0);
       s.segp.run(outs[0], out.mask.data(), SegImpl::AUTO);

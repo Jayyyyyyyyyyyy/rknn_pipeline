@@ -5,6 +5,7 @@ MP4 或 UVC 摄像头 → MPP 硬解(NV12 dma-buf)→ FrameDispatcher → RGA le
 
 ## 版本
 
+- **v2.3.0** — 深度测距:新增 `kind: depth` 深度图模型(FP16 输出),聚合阶段给检测框填框内深度众数距离(米),标签显示 `类别 置信度% 距离m`;新增 `test_depth` 单测;sink 改为逐帧编码且封装时指定源帧率(修复输出视频时长与源不一致)。
 - **v2.2.0** — ByteTrack 多目标跟踪(Post 后单写者 stage,检测框分配 track_id);双段式标签(左上 `类别 置信度%` 白字 + 右下 `#id` 黄字);匹配器/Kalman 三处数学修复(详见 commit)。
 - **v2.1.1** — 检测框标签(类别名+置信度,FreeType 字形缓存画进 overlay 层)。
 - **v2.0.0** — RGA-only 零拷贝管线:MPP 硬编替代 x264(370ms/帧 → 4.7ms/帧);输入帧 dma-buf 零拷贝导入;seg 调色板小图 + RGA 放大(overlay 29ms → 1.4ms);修复 NV12 pad 行绿条;**删除 CPU sink 与 --rga-overlay 开关(BREAKING)**;修复 yaml max_frames 覆盖 CLI。
@@ -14,7 +15,7 @@ MP4 或 UVC 摄像头 → MPP 硬解(NV12 dma-buf)→ FrameDispatcher → RGA le
 
 ```
 apps/run_pipeline.cc        主程序
-configs/pipeline.yaml       det + pose + seg(hybrid) 配置
+configs/pipeline.yaml       det + pose + seg(hybrid) + depth 配置
 src/
   core/       types / queue / thread_pool / pipeline
   source/     Mp4MppDecoder / UvcMjpegDecoder(摄像头)
@@ -29,7 +30,7 @@ src/
   sink/       RGA 合成(小图 mask 放大 + blend) + MPP 硬编 → ffmpeg 封装
   monitor/    TraceRecord / SPSC ring / Monitor 线程
 tools/build_board.sh        板上编译
-tests/                      M0 单测(test_post / test_seg)
+tests/                      M0 单测(test_post / test_seg / test_track / test_depth)
 third_party/                rknn_api / librga 头
 ```
 
@@ -122,6 +123,25 @@ track:
 调试:`RKNN_TRACK_DEBUG=1` 输出 NEW(带 best_iou)/UNMATCH/REACT 事件行,`=2` 加每帧轨迹状态;
 调试行含模型名(det/pose/seq 空间相互独立,勿混着分析)。
 
+## 深度测距(depth 模型)
+
+`kind: depth` 的模型只走前处理 + RKNN,不做后处理:输出 (1,1,H,W) FP16 深度(米),
+Post 阶段转成 uint16 厘米图(0 = 无效)并带上该模型的 letterbox。每帧聚合后,
+用**深度模型自己的 letterbox** 把检测框映射进深度图,框内采样(≤2048 点),
+按 min~max 分 64 桶取众数桶均值(框内占主导的深度面,比均值抗背景/遮挡),
+得到 `Det::dist`(米)。深度结果按采集时间戳判过期(>2s 不参与标注),
+框标签显示为 `car 92% 3.2m`。
+
+```yaml
+  - name: depth
+    path: models/yolo26n-depth-fp16.rknn
+    kind: depth
+    trigger: {every_n: 3}   # 深度推理慢,降帧率跑
+    queue: {depth: 2, drop: oldest}
+```
+
+单测:`test_depth`(均匀深度 / letterbox 映射 / 众数 vs 均值 / 无效值 / 大框采样上限)。
+
 ## 已知约束
 
 - **同一 `rknn_context` 不能并发 `rknn_run`**;`rknn_dup_context` 后首次 `run` 在本板 SDK(2.5.0)上 SEGV。
@@ -130,7 +150,7 @@ track:
 - 对外报数建议先锁 NPU/DMC/CPU governor 为 performance(需 sudo)。
 - CLI `--video` / `--out` 优先于 yaml(带 `_from_cli` 标记);yaml 只有在 CLI 没传时才生效。
 - overlay 全部走 RGA 硬件合成:det/pose 全分辨率细线,seg 调色板画 640x360 小图后 RGA 放大,两层 SRC_OVER 叠加。
-- Sink 是 latest 模式:结果更新才重画;MPP 硬编 NV12 零拷贝(dma-buf 导入),ffmpeg 只做 mp4 封装(-c:v copy)。
+- Sink 每帧都编码(输出与源等长);latest 模式只在结果更新时重画 overlay,没更新沿用上一帧。MPP 硬编 NV12 零拷贝(dma-buf 导入),ffmpeg 只做 mp4 封装(`-c:v copy`,裸流按源帧率 `-framerate` 封装)。
 
 ## Monitor
 

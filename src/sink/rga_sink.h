@@ -9,6 +9,7 @@
 // pipeline 回退到 CPU overlay 路径。
 // 覆盖层说明:BGRA(a=0 透明),检测框按类别着色(不写字),pose 骨架+关键点,
 // 分割 mask 按调色板展开(a≈88%),由 RGA 双线性放大到原分辨率。
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -99,9 +100,12 @@ class RgaSink {
 
   // MPP 硬编初始化(RTSP / mp4 共用);失败返回 false
   bool init_encoder(double fps) {
+    if (fps > 1) fps_ = fps;
     if (enc_inited_) return true;
     std::string err;
-    if (!enc_.init(w_, h_, ws_, hs_, (fps > 1 ? (int)fps : 30), &err)) {
+    // 四舍五入:29.99fps 不能截断成 29(写进 SPS VUI,mp4 时长会差 3%)
+    const int ifps = fps > 1 ? (int)std::lround(fps) : 30;
+    if (!enc_.init(w_, h_, ws_, hs_, ifps, &err)) {
       LOGI("[rga_sink] MppEncoder 初始化失败: %s\n", err.c_str());
       return false;
     }
@@ -128,7 +132,8 @@ class RgaSink {
   bool open_rtsp(const std::string& url, double fps) {
     if (!init_encoder(fps)) return false;
     std::string err;
-    if (!rtsp_.open(url, w_, h_, (fps > 1 ? (int)fps : 30), enc_.hdr(), &err)) {
+    const int ifps = fps > 1 ? (int)std::lround(fps) : 30;
+    if (!rtsp_.open(url, w_, h_, ifps, enc_.hdr(), &err)) {
       LOGI("[rtsp] 初始化失败: %s\n", err.c_str());
       return false;
     }
@@ -136,38 +141,44 @@ class RgaSink {
     return true;
   }
 
-  void write(const Frame& f, const JoinedFrame& j) {
+  // redraw=false:结果没更新,沿用上一帧 overlay,但仍逐帧编码 ——
+  // 输出视频必须与源等长(帧数/时长),不能只在结果更新时出帧
+  void write(const Frame& f, const JoinedFrame& j, bool redraw = true) {
     if (!rawf_ && rtsp_.url().empty()) return;
     const int64_t t0 = now_ns();
     const DecodedFrame& df = f.raw();
 
     // 1) CPU 画图:seg → 小画布(调色板 1:1);det/pose → 全分辨率细线
-    const Result* seg_res = nullptr;
-    bool has_det = false;
-    for (auto& kv : j.by_model) {
-      if (kv.second.kind == ModelKind::Segmentation) {
-        if (!seg_res) seg_res = &kv.second;
-      } else {
-        has_det = true;
-      }
-    }
-    if (seg_res) {
-      ensure_small(f, *seg_res);
-      const Letterbox lb = mask_letterbox(f, *seg_res);
-      RgbaView sv{ov_small_.data(), smw_, smh_, smw_};
-      rgba_mask_small(sv, seg_res->data.mask.data(), seg_res->data.mask_w,
-                      lb.pad_x, lb.pad_y, 0, 225);
-    }
-    if (has_det) {
-      memset(ov_.data(), 0, ov_.size());
-      RgbaView view{ov_.data(), w_, h_, w_};
+    if (redraw) {
+      const Result* seg_res = nullptr;
+      bool has_det = false;
       for (auto& kv : j.by_model) {
-        if (kv.second.kind != ModelKind::Segmentation) {
-          rgba_draw_dets(view, kv.second.data.dets, 0.25f);
-          if (label_en_ && tc_)
-            rgba_draw_labels(view, kv.second.data.dets, *tc_, kv.second.data.classes);
+        if (kv.second.kind == ModelKind::Segmentation) {
+          if (!seg_res) seg_res = &kv.second;
+        } else if (kv.second.kind != ModelKind::Depth) {
+          has_det = true;  // depth 结果不渲染,只参与聚合测距
         }
       }
+      if (seg_res) {
+        ensure_small(f, *seg_res);
+        const Letterbox lb = mask_letterbox(f, *seg_res);
+        RgbaView sv{ov_small_.data(), smw_, smh_, smw_};
+        rgba_mask_small(sv, seg_res->data.mask.data(), seg_res->data.mask_w,
+                        lb.pad_x, lb.pad_y, 0, 225);
+      }
+      if (has_det) {
+        memset(ov_.data(), 0, ov_.size());
+        RgbaView view{ov_.data(), w_, h_, w_};
+        for (auto& kv : j.by_model) {
+          if (kv.second.kind != ModelKind::Segmentation && kv.second.kind != ModelKind::Depth) {
+            rgba_draw_dets(view, kv.second.data.dets, 0.25f);
+            if (label_en_ && tc_)
+              rgba_draw_labels(view, kv.second.data.dets, *tc_, kv.second.data.classes);
+          }
+        }
+      }
+      has_det_ = has_det;
+      has_seg_ = seg_res != nullptr;
     }
     const int64_t t1 = now_ns();
 
@@ -177,18 +188,18 @@ class RgaSink {
     if (!cvt_bgra(hs, df)) { ++fail_; return; }
 
     // 3) RGA 合成:seg 小图放大层先压,det/pose 细线层后压(均 SRC_OVER)
-    if (seg_res) {
+    if (has_seg_) {
       rga_buffer_t ssmall = wrap_small();
       rga_buffer_t dfull = wrap_seg_full();
       if (!OK(imresize_t(ssmall, dfull, 0, 0, INTER_LINEAR, 1))) { ++fail_; return; }
     }
     {
       rga_buffer_t zero; memset(&zero, 0, sizeof(zero));
-      if (seg_res) {
+      if (has_seg_) {
         rga_buffer_t segb = wrap_seg_full();
         if (!OK(imblend_t(segb, zero, wrap_out(), IM_ALPHA_BLEND_SRC_OVER, 1))) { ++fail_; return; }
       }
-      if (has_det) {
+      if (has_det_) {
         rga_buffer_t ovb = wrap_ov();
         if (!OK(imblend_t(ovb, zero, wrap_out(), IM_ALPHA_BLEND_SRC_OVER, 1))) { ++fail_; return; }
       }
@@ -255,10 +266,13 @@ class RgaSink {
       }
       fclose(rawf_);
       rawf_ = nullptr;
-      // ffmpeg 从裸流文件封装 mp4
+      // ffmpeg 从裸流文件封装 mp4;裸流无时间戳,必须指定源帧率,否则时长错
       if (!mp4_path_.empty()) {
-        std::string cmd = "ffmpeg -y -loglevel warning -f h264 -i " + raw_path_ + " -c:v copy '" + mp4_path_ + "'";
-        int rc = system(cmd.c_str());
+        char cmd[1024];
+        snprintf(cmd, sizeof cmd,
+                 "ffmpeg -y -loglevel warning -framerate %.3f -f h264 -i %s -c:v copy '%s'",
+                 fps_, raw_path_.c_str(), mp4_path_.c_str());
+        int rc = system(cmd);
         LOGI("[rga_sink] ffmpeg 封装 rc=%d\n", rc);
       }
     }
@@ -370,6 +384,8 @@ class RgaSink {
   MppEncoder enc_;
   std::vector<uint8_t> bitstream_;
   int w_ = 0, h_ = 0, ws_ = 0, hs_ = 0;
+  double fps_ = 30.0;  // 封装 mp4 用(裸流无时间戳)
+  bool has_det_ = false, has_seg_ = false;  // 上一帧 overlay 是否有对应图层
   DmaBuffer out_;
   rga_buffer_handle_t out_handle_ = 0;
   DmaBuffer nv12_out_;

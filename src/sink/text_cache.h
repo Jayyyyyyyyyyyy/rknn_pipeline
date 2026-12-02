@@ -159,19 +159,23 @@ class TextCache {
 };
 
 // 检测框标签,两段式布局(id 拆到右下角独立块,不再和类别/置信度挤一行):
-//   左上角  "car 92%"   黑底白字 —— 类别 + 置信度(整数百分比,更省宽)
-//   右下角  "#12"       黑底黄字 —— track id(高亮色,一眼锁定跨帧一致性)
+//   左上角  "car 92% 3.2m"  黑底白字 —— 类别 + 置信度 + 距离(有深度时才有,1 位小数)
+//   右下角  "#12"           黑底黄字 —— track id(高亮色,一眼锁定跨帧一致性)
 // 主标签大字号优先;id 标签只在"不与主标签重叠"时画,双行都放不下的小框只画主标签。
 // 只处理纯检测框(pose 的 Det nk>0 跳过);框/标签坐标全部逐像素 clamp。
 inline void rgba_draw_labels(const RgbaView& im, const std::vector<Det>& dets, TextCache& tc,
                              const std::vector<std::string>* classes = nullptr) {
   constexpr int kInset = 4;  // 标签与框线的内边距
-  char main_label[40], id_label[12];
+  char main_label[48], id_label[12];
   for (const auto& d : dets) {
     if (d.nk > 0) continue;
     float sc = d.score < 0.f ? 0.f : (d.score > 1.f ? 1.f : d.score);
-    snprintf(main_label, sizeof main_label, "%s %.0f%%", det_class_name(d.cls, classes),
-             sc * 100.f);
+    if (d.dist >= 0.f)
+      snprintf(main_label, sizeof main_label, "%s %.0f%% %.1fm",
+               det_class_name(d.cls, classes), sc * 100.f, d.dist);
+    else
+      snprintf(main_label, sizeof main_label, "%s %.0f%%", det_class_name(d.cls, classes),
+               sc * 100.f);
     const bool has_tid = d.tid >= 0;
     if (has_tid) snprintf(id_label, sizeof id_label, "#%d", d.tid);
     int x1 = (int)d.x1, y1 = (int)d.y1, x2 = (int)d.x2, y2 = (int)d.y2;
