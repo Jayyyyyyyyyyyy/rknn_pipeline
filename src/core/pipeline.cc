@@ -92,6 +92,7 @@ bool Pipeline::load_yaml(const std::string& path, std::string* err) {
     if (auto a = m->get("announce")) {
       cfg_.nav.event_min_interval_ms = a->int_("min_interval_ms", cfg_.nav.event_min_interval_ms);
       cfg_.nav.stop_repeat_ms = a->int_("stop_repeat_ms", cfg_.nav.stop_repeat_ms);
+      cfg_.nav.straight_repeat_ms = a->int_("straight_repeat_ms", cfg_.nav.straight_repeat_ms);
       cfg_.nav.invalid_warn_ms = a->int_("invalid_warn_ms", cfg_.nav.invalid_warn_ms);
     }
     cfg_.nav.stop_dist_m = m->float_("stop_dist_m", cfg_.nav.stop_dist_m);
@@ -401,8 +402,22 @@ void Pipeline::decode_loop() {
         LOGI("[sink] overlay 走 RGA 合成 + MPP 硬编\n");
       }
       // 逐帧编码:输出视频与源等长;结果更新时才重画 overlay(没更新沿用上一帧)
-      rga_sink_.set_nav_text(cfg_.nav.enable ? std::string(nav_banner_text(nav_.display_state()))
-                                             : std::string());
+      if (cfg_.nav.enable) {
+        const NavState st = nav_.display_state();
+        rga_sink_.set_nav_text(rga_sink_.supports_cjk() ? nav_banner_text_zh(st)
+                                                        : nav_banner_text(st));
+        NavIndicator ind;
+        ind.show = st == NavState::Straight || st == NavState::VeerLeft ||
+                   st == NavState::VeerRight || st == NavState::Stop;
+        ind.state = st;
+        ind.offset = nav_.ema_offset();
+        ind.deadband = cfg_.nav.deadband;
+        ind.strong = cfg_.nav.strong;
+        rga_sink_.set_nav_indicator(ind);
+      } else {
+        rga_sink_.set_nav_text(std::string());
+        rga_sink_.set_nav_indicator(NavIndicator{});
+      }
       rga_sink_.write(keep, draw, changed);
       keep.release();
     }

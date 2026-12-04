@@ -4,7 +4,7 @@
 //   - 时间基滞回(进入快/退出慢,与帧率、every_n 无关)
 //   - EMA 偏移 + 双阈值(死区/强偏,帧宽归一化)
 //   - 仲裁 LOST > STOP > VEER/STRAIGHT
-//   - 事件去重 + STOP 周期重播 + 全局最小间隔(CRITICAL 豁免)
+//   - 事件去重 + STOP/直行周期重播 + 全局最小间隔(CRITICAL 豁免)
 //   - 感知连续无效 -> 一次 SENSOR_WARN
 // 与旧实现的差异:STOP 距离改用深度米制(旧版是 bbox 底边 y 比例)。
 #include <cmath>
@@ -135,18 +135,22 @@ class NavDecision {
         last_stop_emit_us_ != 0 &&
         p.t_us - last_stop_emit_us_ >= ms_to_us(cfg_.stop_repeat_ms))
       stop_repeat = true;
-    if (!changed && !stop_repeat) return false;
+    // 直行周期播报:首个有效直行帧立即播,之后按 straight_repeat_ms 重播
+    bool straight_repeat = false;
+    if (!changed && new_state == NavState::Straight && cfg_.straight_repeat_ms > 0 &&
+        (last_straight_emit_us_ < 0 ||
+         p.t_us - last_straight_emit_us_ >= ms_to_us(cfg_.straight_repeat_ms)))
+      straight_repeat = true;
+    if (!changed && !stop_repeat && !straight_repeat) return false;
 
     if (urg != NavUrgency::Critical && throttled(p.t_us)) {
-      // 状态已更新;本轮不补播(避免迟到的过时提示)
-      last_emitted_state_ = new_state;
-      last_emitted_side_ = new_side;
-      last_emitted_cls_ = cls;
+      // 状态保持"未播报":状态若持续,节流窗口结束后补播;若已回到原状态则自然取消
       return false;
     }
 
     last_emit_us_ = p.t_us;
     if (new_state == NavState::Stop) last_stop_emit_us_ = p.t_us;
+    if (new_state == NavState::Straight) last_straight_emit_us_ = p.t_us;
     last_emitted_state_ = new_state;
     last_emitted_side_ = new_side;
     last_emitted_cls_ = cls;
@@ -207,6 +211,7 @@ class NavDecision {
 
   int64_t last_emit_us_ = 0;
   int64_t last_stop_emit_us_ = 0;
+  int64_t last_straight_emit_us_ = -1;  // -1 = 尚未播报过直行
 
   bool invalid_streak_ = false;
   int64_t invalid_t0_ = 0;

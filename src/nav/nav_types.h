@@ -14,9 +14,9 @@ struct NavConfig {
   // 走廊存在判定:最近 check_rows 个采样行中至少 check_min 行命中
   int check_rows = 3, check_min = 2;
 
-  // 转向阈值(帧宽归一化):|offset| < deadband 直行;deadband~strong 稍偏;>strong 强偏
-  float deadband = 0.008f;
-  float strong = 0.023f;
+  // 转向阈值(帧宽归一化):|offset| < deadband 直行;deadband~strong 轻偏;>strong 强偏
+  float deadband = 0.02f;
+  float strong = 0.05f;
   float ema_alpha = 0.35f;
 
   // 时间基滞回(ms):进入快/退出慢,与帧率、every_n 无关
@@ -26,6 +26,7 @@ struct NavConfig {
   // 播报节奏(ms)
   int event_min_interval_ms = 1800;  // 全局最小事件间隔(CRITICAL 豁免;0=关闭)
   int stop_repeat_ms = 3000;         // STOP 周期重播(0=关闭)
+  int straight_repeat_ms = 4000;     // 直行周期重播(0=关闭;首个有效直行帧立即播报)
   int invalid_warn_ms = 2000;        // 感知连续无效超时 -> 一次告警
 
   // STOP 判据(M2 障碍融合填充 obstacles)
@@ -112,7 +113,7 @@ inline const char* nav_urgency_name(NavUrgency u) {
   return "?";
 }
 
-// overlay 横幅(ASCII:DejaVu 字体无 CJK 字形)
+// overlay 横幅 ASCII 版(无 CJK 字库时回退)
 inline const char* nav_banner_text(NavState s) {
   switch (s) {
     case NavState::Straight: return "GO STRAIGHT";
@@ -125,12 +126,25 @@ inline const char* nav_banner_text(NavState s) {
   return "";
 }
 
+// overlay 横幅中文版(字库含 CJK 时使用)
+inline const char* nav_banner_text_zh(NavState s) {
+  switch (s) {
+    case NavState::Straight: return "保持直行";
+    case NavState::VeerLeft: return "向左前方偏移";
+    case NavState::VeerRight: return "向右前方偏移";
+    case NavState::Stop: return "停止";
+    case NavState::CorridorLost: return "无盲道";
+    case NavState::SensorWarn: return "";
+  }
+  return "";
+}
+
 // 终端播报文本(中文)
 inline const char* nav_event_text(const NavEvent& e) {
   switch (e.state) {
-    case NavState::Straight: return "直行";
-    case NavState::VeerLeft: return e.urgency == NavUrgency::Warn ? "向左转" : "稍向左";
-    case NavState::VeerRight: return e.urgency == NavUrgency::Warn ? "向右转" : "稍向右";
+    case NavState::Straight: return "保持直行";
+    case NavState::VeerLeft: return "向左前方偏移";
+    case NavState::VeerRight: return "向右前方偏移";
     case NavState::Stop:
       if (e.side == NavSide::Left) return "停止,左侧有障碍";
       if (e.side == NavSide::Right) return "停止,右侧有障碍";

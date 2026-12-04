@@ -9,6 +9,7 @@
 
 #include "decision.h"
 #include "flow_lk.h"
+#include "nav_indicator.h"
 #include "nav_types.h"
 #include "obstacle_fuse.h"
 #include "offset_stab.h"
@@ -127,32 +128,33 @@ static NavObstacle mk_ob(float dist, NavSide side, float block) {
 static NavConfig base_cfg() {
   NavConfig c;
   c.event_min_interval_ms = 0;  // 单测默认关全局节流,单独用例覆盖
+  c.straight_repeat_ms = 0;     // 单测默认关直行周期播报,单独用例覆盖
   return c;
 }
 
-// ── 4) 双阈值:强偏 -> TURN(Warn),轻偏 -> 稍偏(Info),直行无事件 ──
+// ── 4) 双阈值:强偏/轻偏都播"向左前方偏移";直行无事件 ──
 static void test_decision_levels() {
   {
     NavDecision d(base_cfg());
     NavEvent e;
-    CHECK(d.update(perc(0, -0.05f), &e));
+    CHECK(d.update(perc(0, -0.08f), &e));
     CHECK(e.state == NavState::VeerLeft && e.side == NavSide::Left);
     CHECK(e.urgency == NavUrgency::Warn);
-    CHECK(std::strcmp(nav_event_text(e), "向左转") == 0);
+    CHECK(std::strcmp(nav_event_text(e), "向左前方偏移") == 0);
   }
   {
     NavDecision d(base_cfg());
     NavEvent e;
-    CHECK(d.update(perc(0, -0.012f), &e));
+    CHECK(d.update(perc(0, -0.03f), &e));
     CHECK(e.state == NavState::VeerLeft && e.urgency == NavUrgency::Info);
-    CHECK(std::strcmp(nav_event_text(e), "稍向左") == 0);
+    CHECK(std::strcmp(nav_event_text(e), "向左前方偏移") == 0);
   }
   {
     NavDecision d(base_cfg());
     NavEvent e;
-    CHECK(d.update(perc(0, 0.05f), &e));
+    CHECK(d.update(perc(0, 0.08f), &e));
     CHECK(e.state == NavState::VeerRight && e.urgency == NavUrgency::Warn);
-    CHECK(std::strcmp(nav_event_text(e), "向右转") == 0);
+    CHECK(std::strcmp(nav_event_text(e), "向右前方偏移") == 0);
   }
   {
     NavDecision d(base_cfg());
@@ -304,6 +306,41 @@ static void test_decision_throttle() {
     }
   }
   CHECK(!suppressed || d.state() == NavState::Straight);
+}
+
+// ── 9b) 直行周期播报:首个直行帧立即播,随后按 straight_repeat_ms 重播;
+//       偏移状态播"向左/右前方偏移",veer 期间不重播直行 ──
+static void test_decision_straight_repeat() {
+  NavConfig c;
+  c.event_min_interval_ms = 0;
+  c.straight_repeat_ms = 1000;
+  NavDecision d(c);
+  NavEvent e;
+  CHECK(d.update(perc(0, 0.f), &e));
+  CHECK(e.state == NavState::Straight && e.urgency == NavUrgency::Info);
+  CHECK(std::strcmp(nav_event_text(e), "保持直行") == 0);
+
+  int64_t t = 0;
+  int n = 0;
+  for (int i = 0; i < 90; ++i) {
+    t += 33333;
+    if (d.update(perc(t, 0.f), &e)) {
+      CHECK(e.state == NavState::Straight);
+      ++n;
+    }
+  }
+  CHECK(n >= 2 && n <= 4);  // ~3s 内重播 2~3 次
+
+  NavDecision d2(c);
+  CHECK(d2.update(perc(0, -0.06f), &e));
+  CHECK(e.state == NavState::VeerLeft);
+  CHECK(std::strcmp(nav_event_text(e), "向左前方偏移") == 0);
+  int extra = 0;
+  for (int i = 0; i < 90; ++i) {
+    t += 33333;
+    if (d2.update(perc(t, -0.06f), &e)) ++extra;
+  }
+  CHECK(extra == 0);  // 偏移持续时去重后静默
 }
 
 // ── 10) 障碍底边行的走廊区间(任意 y;底边被遮挡时向上探) ──
@@ -490,6 +527,78 @@ static void test_offset_stab() {
   CHECK(max_out < 0.012f);
 }
 
+// ── 15) 导航指示器:隐藏不画 / 直行绿箭头 / 偏移侧倾 + 颜色分级 / 停止暂停图标 ──
+static void test_nav_indicator() {
+  const int w = 1280, h = 720;  // S=2/3 → 面板 600x100,底边距 27px
+  std::vector<uint8_t> buf((size_t)w * h * 4, 0);
+  RgbaView v{buf.data(), w, h, w};
+  auto at = [&](int x, int y) { return *(const Bgra*)(buf.data() + ((size_t)y * w + x) * 4); };
+  auto count_if = [&](bool (*pred)(Bgra), int xl, int xr) {
+    int n = 0;
+    for (int y = 0; y < h; ++y)
+      for (int x = xl; x < xr; ++x)
+        if (pred(at(x, y))) ++n;
+    return n;
+  };
+  auto is_green = [](Bgra c) { return c.b < 120 && c.g > 180 && c.r < 120; };
+  auto is_orange = [](Bgra c) { return c.b < 90 && c.g > 90 && c.g < 170 && c.r > 220; };
+  auto is_amber = [](Bgra c) { return c.b < 60 && c.g > 160 && c.g < 215 && c.r > 220; };
+  auto is_red = [](Bgra c) { return c.r > 200 && c.g < 90 && c.b < 90; };
+  auto is_white = [](Bgra c) { return c.r > 225 && c.g > 225 && c.b > 225; };
+  const double S = h / 1080.0;
+  auto px = [&](double v) { return (int)std::lround(v * S); };
+  const int x0 = (w - px(900)) / 2, y0 = h - px(40) - px(150);
+  const int cx = x0 + px(900) / 2, bar_y = y0 + px(150) - px(26);
+
+  // 隐藏:一个像素都不画
+  rgba_draw_nav_indicator(v, NavIndicator{});
+  size_t nz = 0;
+  for (uint8_t b : buf) nz += b != 0;
+  CHECK(nz == 0);
+
+  // 直行:箭头立正为绿色,游标贴中心
+  NavIndicator ni;
+  ni.show = true;
+  ni.state = NavState::Straight;
+  ni.offset = 0.01f;  // 死区内:箭头仍回正
+  rgba_draw_nav_indicator(v, ni);
+  CHECK(is_green(at(cx, y0 + 50 - 1 - 18)));  // 箭杆(中心上方)
+  CHECK(is_white(at(cx, bar_y + 1)));         // 游标白芯在中心
+  CHECK(count_if(is_orange, 0, w) == 0);
+  CHECK(count_if(is_green, 0, w) > 500);
+
+  // 右偏强(>strong):箭头右倾 + 橙红,游标明显在中心右侧
+  std::fill(buf.begin(), buf.end(), 0);
+  ni.state = NavState::VeerRight;
+  ni.offset = 0.12f;
+  rgba_draw_nav_indicator(v, ni);
+  const int nR = count_if(is_orange, cx, w), nL = count_if(is_orange, 0, cx);
+  CHECK(nR > 100 && nR > nL * 2);
+  const int kx_r = cx + (int)std::lround(0.12f / 0.15f * (px(900) / 2 - px(56)));
+  CHECK(is_white(at(kx_r, bar_y + 1)));
+  CHECK(count_if(is_green, 0, w) < 100);  // 仅死区绿带,不再有绿色箭头
+
+  // 左偏轻(deadband~strong):琥珀色,游标在中心左侧
+  std::fill(buf.begin(), buf.end(), 0);
+  ni.state = NavState::VeerLeft;
+  ni.offset = -0.03f;
+  rgba_draw_nav_indicator(v, ni);
+  const int kx_l = cx - (int)std::lround(0.03f / 0.15f * (px(900) / 2 - px(56)));
+  CHECK(is_amber(at(kx_l - 6, bar_y + 1)));  // 游标外圈(白芯半径内缩)
+  CHECK(is_white(at(kx_l, bar_y + 1)));
+  CHECK(count_if(is_orange, 0, w) == 0);
+
+  // 停止:红色暂停圆 + 白竖杠
+  std::fill(buf.begin(), buf.end(), 0);
+  ni.state = NavState::Stop;
+  rgba_draw_nav_indicator(v, ni);
+  const int cy = y0 + 50 - 3;
+  CHECK(is_red(at(cx, cy)));
+  CHECK(is_white(at(cx - 6, cy)));
+  CHECK(is_white(at(cx + 6, cy)));
+  CHECK(count_if(is_green, 0, w) == 0);  // 停止不画绿色箭头
+}
+
 int main() {
   test_scan_center_shift();
   test_scan_letterbox();
@@ -500,11 +609,13 @@ int main() {
   test_decision_sensor_warn();
   test_decision_no_flap();
   test_decision_throttle();
+  test_decision_straight_repeat();
   test_row_span();
   test_fuse_obstacles();
   test_fuse_stop_integration();
   test_flow_lk();
   test_offset_stab();
+  test_nav_indicator();
   std::puts("test_nav OK");
   return 0;
 }

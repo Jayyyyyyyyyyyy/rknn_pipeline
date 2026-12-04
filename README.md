@@ -5,6 +5,7 @@ MP4 或 UVC 摄像头 → MPP 硬解(NV12 dma-buf)→ FrameDispatcher → RGA le
 
 ## 版本
 
+- **v2.7.0** — 导航播报优化 + overlay 中文 + 底部方向指示器:直行死区放宽(0.8%→2% 帧宽),直行改为周期播报(`straight_repeat_ms` 默认 4s,首个有效直行帧立即播"保持直行"),道路偏移播报改为"向左前方偏移"/"向右前方偏移";FreeType 字形缓存加 UTF-8 解码 + CJK 字库自动探测(wqy-zenhei / Noto Sans CJK,`RKNN_FONT` 可覆盖),横幅随播报改中文并独立 36px 字号;无 CJK 字库时回退 ASCII 横幅;底部居中新增方向指示器(箭头按偏移倾斜 = 纠正方向,刻度绿带 = 直行死区,游标 = 当前 EMA 偏移,停止显示红色暂停图标)。
 - **v2.6.0** — 盲道导航 M3:LK 金字塔光流稳像(Y 平面 1/4 下采样 + 3 层金字塔 + 网格角点,中值位移 + 内点率过滤),seg 更新间隙按帧间位移外推走廊偏移,新结果做单帧跳变抑制/连续跳变接受;`test_nav` 增加光流与稳定器用例。
 - **v2.5.0** — 盲道导航 M2:空格子深度融合检测障碍(障碍底边行的走廊区间、侧向 ±8% 帧宽、占道比 block_ratio),近距(默认 ≤4m)正前方或横断走廊的障碍触发 STOP(CRITICAL),播报区分前/左/右;`test_nav` 增加障碍融合与 STOP 闭环用例。
 - **v2.4.0** — 盲道导航 M1:seg 类别图走廊行扫描(k-of-n)+ 时间基滞回决策状态机(直行/转向/丢失/停止/感知告警),中文终端播报 + overlay 顶部 ASCII 横幅;新增 `test_nav` 单测;修复 `Frame` 拷贝赋值丢失 `t_capture_ns`(深度结果过期判定此前从未生效)。
@@ -34,6 +35,7 @@ src/
   sink/       RGA 合成(小图 mask 放大 + blend) + MPP 硬编 → ffmpeg 封装
   monitor/    TraceRecord / SPSC ring / Monitor 线程
 tools/build_board.sh        板上编译
+tools/field_watch.sh        户外插拔即录看守(插 UVC 开录,拔下收尾保存 mp4)
 tests/                      M0 单测(test_post / test_seg / test_track / test_depth / test_nav)
 third_party/                rknn_api / librga 头
 ```
@@ -78,6 +80,30 @@ bash tools/build_board.sh
 输入/输出缓冲均为 DRM dma-buf(普通内存会被内核 mpp_service 拒绝)。
 
 Ctrl-C 优雅停止:SIGINT → 500ms 内 poll 返回 false,正常收尾封装 mp4。
+
+## 户外免键鼠自动录像
+
+无人值守外拍:开机后 `tools/field_watch.sh` 常驻等待 UVC 摄像头,插上后约 2s 自动开录,
+拔出后立即 SIGTERM 让管线优雅收尾(mp4 正常封装),然后等下一次插入。适合没有键盘/屏幕的场景。
+
+```bash
+# 一次性安装开机自启(@reboot crontab,无需 root;可重复执行覆盖)
+tools/install_field_boot.sh install
+
+# 手动起停(调试/临时)
+nohup tools/field_watch.sh >> out/field/watch.log 2>&1 &
+tools/field_stop.sh     # 让当前录像收尾后退出;勿用 pkill -f field_watch.sh(会误杀同名 ssh 命令)
+
+# 卸载自启
+tools/install_field_boot.sh uninstall
+```
+
+输出在 `out/field/`:`field_YYYYmmdd_HHMMSS.mp4`(每插一次一段)、`last.mp4`(最新一段软链)、
+`logs/field_*.log`(管线日志,尾部含 `[summary] frames=...`)、`watch.log`(看守日志)。
+摄像头选择优先 `/dev/v4l/by-id/*-video-index0`,否则 `/dev/video0..9`;可用 `CAM_DEV` 指定。
+分辨率/帧率/输出目录/可选推流用 `CAM_SIZE`(默认 1920x1080)、`CAM_FPS`(30)、`OUT_DIR`、
+`RTSP_URL` 覆盖(加在 crontab 行首即可)。管线秒退会自动重试(连续 3 次退避 10s),
+剩余空间 < 1GB 在看守日志告警。停止看守用 `tools/field_stop.sh`,不要 `pkill -f`。
 
 ## RTSP 实时推流(MediaMTX)
 
@@ -151,9 +177,14 @@ Post 阶段转成 uint16 厘米图(0 = 无效)并带上该模型的 letterbox。
 `nav.enable: true` 时,decode_loop 在有结果更新的帧上内联跑决策层(纯 CPU,<0.2ms):
 取 seg 模型类别图(只扫 letterbox 内容区,排除 padding),从画面中部到底部采 10 行,
 按 `path_class` 找走廊中心线;最近 `rows` 个采样行至少 `min` 行命中才算走廊存在。
-偏移量(帧宽归一化)过 EMA 后双阈值判直行/稍偏/强偏;走廊丢失、近距阻挡、感知无效
-都走时间基滞回(进入快/退出慢,与帧率无关)。事件(中文)打到 stdout,overlay 顶部
-居中显示 ASCII 横幅(`GO STRAIGHT` / `KEEP LEFT` / `KEEP RIGHT` / `STOP` / `NO PATH`)。
+偏移量(帧宽归一化)过 EMA 后双阈值判直行/偏移;走廊丢失、近距阻挡、感知无效
+都走时间基滞回(进入快/退出慢,与帧率无关)。事件(中文)打到 stdout:正常时按
+`straight_repeat_ms` 周期播报"保持直行"(首个有效直行帧立即播),道路不居中播
+"向左前方偏移"/"向右前方偏移"。overlay 顶部居中显示状态横幅(36px):字库含 CJK
+(默认 wqy-zenhei / Noto Sans CJK)时显示
+`保持直行` / `向左前方偏移` / `向右前方偏移` / `停止` / `无盲道`,否则回退 ASCII
+(`GO STRAIGHT` / `KEEP LEFT` / `KEEP RIGHT` / `STOP` / `NO PATH`);可用 `RKNN_FONT`
+指定字体文件。
 
 M2 障碍融合(`obstacle_fuse.h`):各检测模型的框(pose 关键点跳过)按底边行映射进
 走廊类别图,取该行走廊区间(被障碍自身像素遮挡时向上探 8 行),算侧向
@@ -169,6 +200,12 @@ M3 光流稳像(`flow_lk.h` + `offset_stab.h`):decode 线程每帧对源帧 Y �
 增益融合,单次大偏差只小步修正(掩码闪变),连续两次大偏差视为真实变化直接接受。
 光流失效(内点率不足/位移超限)时自动退回原始偏移,不影响决策。
 
+底部方向指示器(`src/sink/nav_indicator.h`,与横幅同帧画进 RGA overlay 层):
+面板居中贴底,大头针箭头按 EMA 偏移倾斜(±32°)= "下一步往哪走";颜色分级
+绿(直行)/ 琥珀(轻偏)/ 橙红(强偏,|offset|>strong)/ 红(停止,暂停图标)。
+下缘刻度带:绿段 = 直行死区,白线 = 满量程 ±15% 帧宽,游标 = 当前偏移
+(死区内贴中心)。跟随箭头方向微调即可回到走廊中心的安全路线。
+
 ```yaml
 nav:
   enable: true
@@ -176,9 +213,9 @@ nav:
   path_class: 0           # 盲道类别 id(可行道路)
   rows: {top: 0.50, bottom: 1.00}     # 采样行带(眼镜相机前视,近场从画面中部起)
   corridor_check: {rows: 3, min: 2}   # k-of-n 走廊存在判定
-  offset: {deadband: 0.008, strong: 0.023, ema: 0.35}
+  offset: {deadband: 0.02, strong: 0.05, ema: 0.35}  # 直行死区 2% 帧宽(放宽),>5% 强偏
   hysteresis: {lost_enter_ms: 500, lost_exit_ms: 300, stop_enter_ms: 200, stop_exit_ms: 600}
-  announce: {min_interval_ms: 1800, stop_repeat_ms: 3000, invalid_warn_ms: 2000}
+  announce: {min_interval_ms: 1800, stop_repeat_ms: 3000, straight_repeat_ms: 4000, invalid_warn_ms: 2000}
   stop_dist_m: 4.0          # 障碍距离 <= 此值且挡路 -> STOP(起步 4m,联调校准)
   stop_block_ratio: 0.5     # 障碍占走廊宽 >= 此比例视为挡路(宽障碍横断)
   obstacle_side_thresh: 0.08  # |障碍中心-走廊中心| <= 帧宽*此值 -> 正前方
@@ -191,7 +228,7 @@ nav:
 
 单测:`test_nav`(扫描中心/偏移、letterbox 映射、k-of-n、障碍融合侧向+占道比+STOP 闭环、
 转向分级、丢失/停止滞回、感知告警、防抖、播报节流、光流平移恢复/无效判定、
-偏移外推/跳变抑制/抖动收敛)。
+偏移外推/跳变抑制/抖动收敛、指示器绘制与颜色分级)。
 
 ## 已知约束
 

@@ -75,9 +75,9 @@ nav:                  # 盲道导航决策层(M1:走廊扫描 + 转向/丢失/�
   path_class: 0       # 盲道类别 id(可行道路)
   rows: {top: 0.50, bottom: 1.00}      # 采样行带(原图归一化 y,底部=1.0)
   corridor_check: {rows: 3, min: 2}    # 最近 3 行至少 2 行命中才算走廊存在
-  offset: {deadband: 0.008, strong: 0.023, ema: 0.35}  # 帧宽归一化转向阈值
+  offset: {deadband: 0.02, strong: 0.05, ema: 0.35}  # 帧宽归一化转向阈值(直行死区放宽)
   hysteresis: {lost_enter_ms: 500, lost_exit_ms: 300, stop_enter_ms: 200, stop_exit_ms: 600}
-  announce: {min_interval_ms: 1800, stop_repeat_ms: 3000, invalid_warn_ms: 2000}
+  announce: {min_interval_ms: 1800, stop_repeat_ms: 3000, straight_repeat_ms: 4000, invalid_warn_ms: 2000}
   stop_dist_m: 4.0            # 障碍距离 <= 此值且挡路 -> STOP(起步 4m,联调校准)
   stop_block_ratio: 0.5       # 障碍占走廊宽 >= 此比例视为挡路(宽障碍横断)
   obstacle_side_thresh: 0.08  # |障碍中心-走廊中心| <= 帧宽*此值 -> 正前方

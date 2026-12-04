@@ -11,6 +11,7 @@
 // 分割 mask 按调色板展开(a≈88%),由 RGA 双线性放大到原分辨率。
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -24,6 +25,7 @@
 #include "../source/mpp_decoder.h"
 #include "rgba_draw.h"
 #include "text_cache.h"
+#include "nav_indicator.h"
 #include "mpp_encoder.h"
 #include "rtsp_pusher.h"
 #include "dma_buffer.h"  // DmaBuffer + rk::dma_buf_sync(从本文件拆出,可复用)
@@ -87,8 +89,23 @@ class RgaSink {
     if (label_en_) {
       tc_ = std::make_unique<TextCache>();
       tc_->set_alpha_bg(lb_alpha_);
-      if (tc_->init("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", lb_big_, lb_small_)) {
-        LOGI("[rga_sink] 标签开启: %dpx/%dpx 底色a=%d\n", lb_big_, lb_small_, lb_alpha_);
+      // 优先中文字体(横幅/标签可用中文),最后回退 DejaVu(仅 ASCII);
+      // 可用 RKNN_FONT 环境变量覆盖
+      static const char* kFonts[] = {
+          "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+          "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+          "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+      };
+      const char* chosen = nullptr;
+      if (const char* env = std::getenv("RKNN_FONT"))
+        if (tc_->init(env, lb_big_, lb_small_, kNavBannerPx)) chosen = env;
+      for (const char* f : kFonts) {
+        if (chosen) break;
+        if (tc_->init(f, lb_big_, lb_small_, kNavBannerPx)) chosen = f;
+      }
+      if (chosen) {
+        LOGI("[rga_sink] 标签开启: %s %dpx/%dpx 横幅%dpx 中文=%s 底色a=%d\n", chosen, lb_big_,
+             lb_small_, kNavBannerPx, tc_->has_cjk() ? "是" : "否", lb_alpha_);
       } else {
         LOGI("[rga_sink] 字体初始化失败,标签关闭\n");
         tc_.reset();
@@ -166,9 +183,10 @@ class RgaSink {
         rgba_mask_small(sv, seg_res->data.mask.data(), seg_res->data.mask_w,
                         lb.pad_x, lb.pad_y, 0, 225);
       }
-      // nav 横幅和 det 框/标签同属 ov_ 层:任一存在就整层重画
+      // nav 横幅/指示器和 det 框/标签同属 ov_ 层:任一存在就整层重画
       const bool has_nav = !nav_text_.empty() && tc_ != nullptr;
-      if (has_det || has_nav) {
+      const bool has_ind = ind_.show;
+      if (has_det || has_nav || has_ind) {
         memset(ov_.data(), 0, ov_.size());
         RgbaView view{ov_.data(), w_, h_, w_};
         if (has_det) {
@@ -181,11 +199,12 @@ class RgaSink {
           }
         }
         if (has_nav) {
-          const int lw = tc_->label_w(nav_text_.c_str(), 0);
-          tc_->draw_label(view, (w_ - lw) / 2, 16, nav_text_.c_str(), 0);
+          const int lw = tc_->label_w(nav_text_.c_str(), 2);
+          tc_->draw_label(view, (w_ - lw) / 2, 12, nav_text_.c_str(), 2);
         }
+        if (has_ind) rgba_draw_nav_indicator(view, ind_);
       }
-      has_det_ = has_det || has_nav;
+      has_det_ = has_det || has_nav || has_ind;
       has_seg_ = seg_res != nullptr;
     }
     const int64_t t1 = now_ns();
@@ -305,10 +324,14 @@ class RgaSink {
     if (!en) { tc_.reset(); }
   }
 
-  // 导航状态横幅(顶部居中;空串 = 不画)。overlay 字库仅 ASCII,勿传中文。
+  // 导航状态横幅(顶部居中;空串 = 不画)。中文需 CJK 字库,见 supports_cjk()
   void set_nav_text(std::string t) { nav_text_ = std::move(t); }
+  bool supports_cjk() const { return tc_ && tc_->has_cjk(); }
+  // 底部方向指示器(show=false = 不画)
+  void set_nav_indicator(const NavIndicator& ni) { ind_ = ni; }
 
  private:
+  static constexpr int kNavBannerPx = 36;  // 导航横幅字号(1080p 可读)
   static bool OK(IM_STATUS s) { return s == IM_STATUS_NOERROR || s == IM_STATUS_SUCCESS; }
 
   // 视频 NV12 -> out_ BGRA(不含 blend,合成层分开压)
@@ -397,7 +420,8 @@ class RgaSink {
   int w_ = 0, h_ = 0, ws_ = 0, hs_ = 0;
   double fps_ = 30.0;  // 封装 mp4 用(裸流无时间戳)
   bool has_det_ = false, has_seg_ = false;  // 上一帧 overlay 是否有对应图层
-  std::string nav_text_;                    // 导航横幅(ASCII)
+  std::string nav_text_;                    // 导航横幅(中文或 ASCII)
+  NavIndicator ind_;                        // 底部方向指示器状态
   DmaBuffer out_;
   rga_buffer_handle_t out_handle_ = 0;
   DmaBuffer nv12_out_;

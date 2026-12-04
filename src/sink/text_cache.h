@@ -41,12 +41,18 @@ class TextCache {
     if (lib_) FT_Done_FreeType(lib_);
   }
 
-  bool init(const char* font_path, int size_big, int size_small) {
+  // size_banner > 0 时开第三档字号(slot 2)专用于导航横幅,否则同 slot 0
+  bool init(const char* font_path, int size_big, int size_small, int size_banner = 0) {
     if (FT_Init_FreeType(&lib_) != 0) return false;
-    if (FT_New_Face(lib_, font_path, 0, &face_) != 0) { lib_ = nullptr; return false; }
+    if (FT_New_Face(lib_, font_path, 0, &face_) != 0) {
+      FT_Done_FreeType(lib_);
+      lib_ = nullptr;
+      return false;
+    }
     sizes_[0] = size_big > 0 ? size_big : 20;
     sizes_[1] = size_small > 0 ? size_small : 14;
-    for (int s = 0; s < 2; ++s) {
+    sizes_[2] = size_banner > 0 ? size_banner : sizes_[0];
+    for (int s = 0; s < 3; ++s) {
       if (FT_Set_Pixel_Sizes(face_, 0, sizes_[s]) != 0) return false;
       cur_ = s;
       asc_[s] = (int)(face_->size->metrics.ascender >> 6);
@@ -56,6 +62,9 @@ class TextCache {
     }
     return true;
   }
+
+  // 字库是否含该码点(用于决定横幅能否用中文;'直' U+76F4)
+  bool has_cjk() const { return face_ && FT_Get_Char_Index(face_, 0x76F4) != 0; }
 
   void set_alpha_bg(int a) { a_bg_ = a < 0 ? 0 : (a > 255 ? 255 : a); }
 
@@ -71,8 +80,8 @@ class TextCache {
     rgba_fill(im, x, y, x + lw, y + lh, Bgra{0, 0, 0, (uint8_t)a_bg_});
     const int baseline = y + kPadY + asc_[slot];
     int pen = x + kPadX;
-    for (const unsigned char* p = (const unsigned char*)s; *p; ++p) {
-      const Glyph& g = glyph(*p, slot);
+    for (const unsigned char* p = (const unsigned char*)s; *p;) {
+      const Glyph& g = glyph(utf8_next(p), slot);
       blend_glyph(im, pen + g.bx, baseline - g.by, g, text);
       pen += g.adv;
     }
@@ -80,6 +89,40 @@ class TextCache {
 
  private:
   static constexpr int kPadX = 4, kPadY = 3;
+
+  // 解码一个 UTF-8 码点并前移指针;非法序列返回 U+FFFD 并跳 1 字节
+  static uint32_t utf8_next(const unsigned char*& p) {
+    const unsigned char b0 = *p;
+    if (b0 < 0x80) {
+      ++p;
+      return b0;
+    }
+    int n = 0;
+    uint32_t cp = 0;
+    if ((b0 & 0xE0) == 0xC0) {
+      n = 2;
+      cp = b0 & 0x1Fu;
+    } else if ((b0 & 0xF0) == 0xE0) {
+      n = 3;
+      cp = b0 & 0x0Fu;
+    } else if ((b0 & 0xF8) == 0xF0) {
+      n = 4;
+      cp = b0 & 0x07u;
+    } else {
+      ++p;
+      return 0xFFFDu;
+    }
+    const unsigned char* q = p + 1;
+    for (int i = 1; i < n; ++i, ++q) {
+      if ((*q & 0xC0) != 0x80) {
+        p = q;
+        return 0xFFFDu;
+      }
+      cp = (cp << 6) | (*q & 0x3Fu);
+    }
+    p = q;
+    return cp;
+  }
 
   struct Glyph {
     int w = 0, h = 0, bx = 0, by = 0, adv = 0;
@@ -91,8 +134,8 @@ class TextCache {
   int text_width(const char* s, int slot) {
     set_slot(slot);
     int w = 0;
-    for (const unsigned char* p = (const unsigned char*)s; *p; ++p)
-      w += glyph(*p, slot).adv;
+    for (const unsigned char* p = (const unsigned char*)s; *p;)
+      w += glyph(utf8_next(p), slot).adv;
     return w;
   }
 
@@ -151,8 +194,8 @@ class TextCache {
 
   FT_Library lib_ = nullptr;
   FT_Face face_ = nullptr;
-  int sizes_[2] = {20, 14};
-  int asc_[2] = {20, 14}, desc_[2] = {0, 0};
+  int sizes_[3] = {20, 14, 20};
+  int asc_[3] = {20, 14, 20}, desc_[3] = {0, 0, 0};
   int cur_ = -1;
   int a_bg_ = 180;
   std::unordered_map<uint64_t, Glyph> cache_;
