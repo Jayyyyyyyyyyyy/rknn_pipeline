@@ -1,6 +1,7 @@
 #include "pipeline.h"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdlib>
 #include <map>
@@ -23,6 +24,8 @@ void PipelineConfig::merge_yaml_defaults(const mini::Node* root) {
   if (!yv.empty() && !video_from_cli) video = yv;
   std::string yrtsp = root->str("rtsp", "");
   if (!yrtsp.empty() && !rtsp_from_cli) rtsp_url = yrtsp;
+  std::string yr = root->str("raw_out", "");
+  if (!yr.empty() && !raw_out_from_cli) raw_out = yr;
   int mf = root->int_("max_frames", -1);
   if (mf > 0 && max_frames < 0) max_frames = mf;
   int wf = root->int_("warmup", -1);
@@ -51,6 +54,11 @@ bool Pipeline::load_yaml(const std::string& path, std::string* err) {
     cfg_.label_size = m->int_("size", cfg_.label_size);
     cfg_.label_size_small = m->int_("size_small", cfg_.label_size_small);
     cfg_.label_alpha = m->int_("alpha", cfg_.label_alpha);
+  }
+  if (auto m = root->get("audio")) {
+    cfg_.audio_enable = m->bool_("enable", cfg_.audio_enable);
+    cfg_.audio_device = m->str("device", cfg_.audio_device);
+    cfg_.audio_dir = m->str("dir", cfg_.audio_dir);
   }
   if (auto m = root->get("track")) {
     cfg_.track_enable = m->bool_("enable", cfg_.track_enable);
@@ -96,7 +104,6 @@ bool Pipeline::load_yaml(const std::string& path, std::string* err) {
       cfg_.nav.invalid_warn_ms = a->int_("invalid_warn_ms", cfg_.nav.invalid_warn_ms);
     }
     cfg_.nav.stop_dist_m = m->float_("stop_dist_m", cfg_.nav.stop_dist_m);
-    cfg_.nav.stop_block_ratio = m->float_("stop_block_ratio", cfg_.nav.stop_block_ratio);
     cfg_.nav.obstacle_side_thresh =
         m->float_("obstacle_side_thresh", cfg_.nav.obstacle_side_thresh);
     cfg_.nav.max_result_age_ms = m->int_("max_result_age_ms", cfg_.nav.max_result_age_ms);
@@ -205,22 +212,46 @@ bool Pipeline::setup(std::string* err) {
          cfg_.nav.deadband, cfg_.nav.strong);
   }
 
-  // 解帧源:/dev/video* = UVC 摄像头(MJPG 采集 + MPP 硬解),否则 MP4 文件
+  // 导航提示音:事件驱动,文件缺失/aplay 失败只降级为无声,不影响管线
+  if (cfg_.audio_enable) {
+    std::string aerr;
+    if (alert_.open(cfg_.audio_dir, cfg_.audio_device, &aerr))
+      LOGI("[audio] 提示音就绪: %s (设备 %s)\n", cfg_.audio_dir.c_str(),
+           cfg_.audio_device.c_str());
+    else
+      LOGE("[audio] 提示音未启用: %s\n", aerr.c_str());
+  }
+
+  // 解帧源:/dev/video* = UVC 摄像头(MJPG 采集 + MPP 硬解),否则 MP4 文件。
+  // by-id 是符号链接(/dev/v4l/by-id/...-video-index0 -> /dev/video0),
+  // 必须先 realpath 再判断,否则会被当成 MP4 送进 avformat,报"无法打开视频"
   if (!cfg_.video.empty()) {
-    if (cfg_.video.rfind("/dev/video", 0) == 0) {
+    char real_dev[PATH_MAX] = {0};
+    const std::string src_path =
+        realpath(cfg_.video.c_str(), real_dev) ? std::string(real_dev) : cfg_.video;
+    auto starts = [](const std::string& s, const char* pre) { return s.rfind(pre, 0) == 0; };
+    if (starts(src_path, "/dev/video") && !starts(src_path, "/dev/video-dec") &&
+        !starts(src_path, "/dev/video-enc")) {
       auto uvc = std::make_unique<UvcMjpegDecoder>();
       const int w = cfg_.cam_w > 0 ? cfg_.cam_w : 1920;
       const int h = cfg_.cam_h > 0 ? cfg_.cam_h : 1080;
       const int fps = cfg_.cam_fps > 0 ? cfg_.cam_fps : 30;
+      if (!cfg_.raw_out.empty()) uvc->set_raw_out(cfg_.raw_out);
       if (!uvc->open(cfg_.video, w, h, fps, err)) return false;
       uvc->set_stop_flag(cfg_.ext_stop);
       src_ = std::move(uvc);
       LOGI("[pipeline] 输入源: UVC 摄像头 %s\n", cfg_.video.c_str());
     } else {
+      if (starts(src_path, "/dev/")) {
+        if (err) *err = "设备不是视频节点(未插入摄像头?): " + cfg_.video;
+        return false;
+      }
       auto mp4 = std::make_unique<Mp4MppDecoder>();
       if (!mp4->open(cfg_.video, err)) return false;
       src_ = std::move(mp4);
       LOGI("[pipeline] 输入源: MP4 文件 %s\n", cfg_.video.c_str());
+      if (!cfg_.raw_out.empty())
+        LOGI("[pipeline] --raw-out 仅对 UVC 源生效(MP4 源文件本身即原视频)\n");
     }
   }
 
@@ -375,6 +406,22 @@ void Pipeline::decode_loop() {
           LOGI("[nav] %s (state=%s side=%s offset=%+.3f urg=%s frame=%lld)\n",
                nav_event_text(ev), nav_state_name(ev.state), nav_side_name(ev.side),
                ev.offset_norm, nav_urgency_name(ev.urgency), (long long)ev.frame_seq);
+        if (ev.state == NavState::Stop) {
+          const NavPerception& np = nav_.perception();
+          for (int i = 0; i < np.obstacle_count; ++i) {
+            const NavObstacle& o = np.obstacles[i];
+            LOGI("[nav]   stop-obs[%d] dist=%.1fm side=%s block=%.2f cx=%.3f cls=%d\n", i,
+                 o.dist_m, nav_side_name(o.side), o.block_ratio, o.cx_norm, o.cls);
+          }
+        }
+        switch (ev.state) {
+          case NavState::Stop: alert_.play(AlertKind::Stop); break;
+          case NavState::VeerLeft: alert_.play(AlertKind::VeerLeft); break;
+          case NavState::VeerRight: alert_.play(AlertKind::VeerRight); break;
+          case NavState::CorridorLost: alert_.play(AlertKind::Lost); break;
+          case NavState::SensorWarn: alert_.play(AlertKind::SensorWarn); break;
+          default: break;  // Straight 不提示
+        }
       }
     }
     if (want_out) {
@@ -413,6 +460,12 @@ void Pipeline::decode_loop() {
         ind.offset = nav_.ema_offset();
         ind.deadband = cfg_.nav.deadband;
         ind.strong = cfg_.nav.strong;
+        const NavPerception& np = nav_.perception();
+        ind.point_valid = np.point_valid;
+        ind.point_x = np.point_x;
+        ind.point_y = np.point_y;
+        ind.row_lo = np.row_lo;
+        ind.row_hi = np.row_hi;
         rga_sink_.set_nav_indicator(ind);
       } else {
         rga_sink_.set_nav_text(std::string());
@@ -533,5 +586,6 @@ void Pipeline::stop() {
     track_th_.join();
   }
   mon_.stop();
+  alert_.close();
   if (decode_th_.joinable()) decode_th_.join();
 }

@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "../aggregator/aggregator.h"
+#include "../audio/alert_player.h"
 #include "../core/queue.h"
 #include "../dispatcher/dispatcher.h"
 #include "../models/models.h"
@@ -32,6 +33,8 @@ struct PipelineConfig {
   bool monitor_console_from_cli = false;  // CLI --no-monitor 优先于 yaml
   bool monitor_jsonl_from_cli = false;    // CLI --monitor-jsonl 优先于 yaml
   std::string rtsp_url;  // 空 = 不推流;如 rtsp://127.0.0.1:8554/live
+  std::string raw_out;   // 非空 = UVC 源原视频录制(MJPG 直存,收尾自动封装同名 .mp4)
+  bool raw_out_from_cli = false;
   int max_frames = -1;    // 0=不限帧; -1=CLI 未指定(待 yaml 并入,setup 归一化)
   int warmup_frames = -1;  // -1=CLI 未指定(待 yaml 并入,setup 归一化)
   // cpu 绑核
@@ -53,6 +56,10 @@ struct PipelineConfig {
   // 检测框标签(类别名+置信度,画进 overlay 层随框线一次 blend)
   bool label_enable = true;
   int label_size = 20, label_size_small = 14, label_alpha = 180;
+  // 导航提示音(耳机口):nav 事件 -> assets/alerts/*.wav,后台 aplay,不阻塞管线
+  bool audio_enable = false;
+  std::string audio_device = "plughw:CARD=rockchipes8388,DEV=0";
+  std::string audio_dir = "assets/alerts";
   // ByteTrack 多目标跟踪(Post 之后、Aggregator 之前的单写者 stage)
   bool track_enable = false;
   track::TrackConfig track;
@@ -101,6 +108,7 @@ class Pipeline {
   sched::PostExecutor post_{mon_, nullptr};
   std::unique_ptr<FrameSource> src_;
   RgaSink rga_sink_;
+  AlertPlayer alert_;
   NavStage nav_;
   LkFlow flow_;  // M3 光流稳像(decode 线程独占)
   std::thread decode_th_;

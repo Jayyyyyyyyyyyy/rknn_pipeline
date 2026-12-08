@@ -5,6 +5,7 @@ video: /home/orangepi/Videos/short_glass_raw.mp4
 # 输出留空则不写视频;写 stdout 用 --out - (暂未支持,用 out 文件)
 out: ""
 rtsp: ""             # 如 rtsp://127.0.0.1:8554/live;空 = 不推流(CLI --rtsp 优先)
+raw_out: ""          # UVC 源原视频录制(CLI --raw-out 优先);建议 .mjpg,收尾自动封装同名 .mp4
 max_frames: 0        # 0 = 完整视频(CLI --max-frames 优先)
 warmup: 30           # 预留字段,当前未启用
 pace: true           # 解码按视频帧率节流:完整跑完不丢帧(不限速时解码抢跑,几秒读完就退出)
@@ -75,11 +76,10 @@ nav:                  # 盲道导航决策层(M1:走廊扫描 + 转向/丢失/�
   path_class: 0       # 盲道类别 id(可行道路)
   rows: {top: 0.50, bottom: 1.00}      # 采样行带(原图归一化 y,底部=1.0)
   corridor_check: {rows: 3, min: 2}    # 最近 3 行至少 2 行命中才算走廊存在
-  offset: {deadband: 0.02, strong: 0.05, ema: 0.35}  # 帧宽归一化转向阈值(直行死区放宽)
+  offset: {deadband: 0.03, strong: 0.05, ema: 0.35}  # 帧宽归一化转向阈值(直行死区 = 2% 的 1.5 倍)
   hysteresis: {lost_enter_ms: 500, lost_exit_ms: 300, stop_enter_ms: 200, stop_exit_ms: 600}
   announce: {min_interval_ms: 1800, stop_repeat_ms: 3000, straight_repeat_ms: 4000, invalid_warn_ms: 2000}
-  stop_dist_m: 4.0            # 障碍距离 <= 此值且挡路 -> STOP(起步 4m,联调校准)
-  stop_block_ratio: 0.5       # 障碍占走廊宽 >= 此比例视为挡路(宽障碍横断)
+  stop_dist_m: 4.0            # 正前方障碍距离 <= 此值 -> STOP;侧向障碍只提示偏移
   obstacle_side_thresh: 0.08  # |障碍中心-走廊中心| <= 帧宽*此值 -> 正前方
   max_result_age_ms: 1000     # seg 结果超过此时长未更新 -> 感知无效
   stab:                       # M3 LK 光流稳像:seg 间隙外推走廊偏移 + 跳变抑制
@@ -90,6 +90,11 @@ nav:                  # 盲道导航决策层(M1:走廊扫描 + 转向/丢失/�
     max_disp_norm: 0.25       # 单帧位移上限(帧宽比例),超限视为无效
     jump: 0.06                # |原始-预测| 超过此值(帧宽归一化)视为可疑跳变
     accept: 0.6               # 正常融合增益(0~1)
+
+audio:                # 导航提示音(3.5mm 耳机口 ES8388):nav 事件 -> assets/alerts/*.wav
+  enable: true
+  device: plughw:CARD=rockchipes8388,DEV=0   # aplay -D 设备串(按声卡名,插拔后稳定)
+  dir: assets/alerts   # 音效目录(stop/veer_left/veer_right/lost/sensor_warn.wav)
 
 monitor:
   period_ms: 1000

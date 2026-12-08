@@ -33,6 +33,7 @@ static void usage() {
       "  --pace              解码按视频帧率节流(完整跑完不丢帧;不带 --out 时推荐加)\n"
       "  --cam-size WxH      UVC 摄像头分辨率(默认 1920x1080)\n"
       "  --cam-fps N         UVC 摄像头帧率(默认 30)\n"
+      "  --raw-out FILE      UVC 源同步记录原视频(MJPG 直存,收尾自动封装同名 .mp4)\n"
       "  --rtsp URL          推流到 MediaMTX,如 rtsp://127.0.0.1:8554/live\n");
 }
 
@@ -82,6 +83,7 @@ int main(int argc, char** argv) {
       cfg.cam_h = atoi(t.substr(x + 1).c_str());
     }
     else if (k == "--cam-fps") { if (i + 1 >= argc) return usage(), 1; cfg.cam_fps = atoi(argv[++i]); }
+    else if (k == "--raw-out") { if (!val(cfg.raw_out)) return usage(), 1; cfg.raw_out_from_cli = true; }
     else if (k == "--model") {
       if (!val(t)) return usage(), 1;
       // path 或 name=path

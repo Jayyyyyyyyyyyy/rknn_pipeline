@@ -7,6 +7,7 @@
 #   CAM_DEV   指定摄像头节点(默认自动:by-id *-video-index0 -> /dev/video0)
 #   CAM_SIZE  采集分辨率(默认 1920x1080)   CAM_FPS 采集帧率(默认 30)
 #   OUT_DIR   输出目录(默认 out/field)     RTSP_URL 可选推流地址
+#   RAW_REC   原视频录制(默认 1,旁存 *_raw.mjpg 并收尾自动封装 *_raw.mp4)
 #   RUN_BIN   管线可执行文件(默认 build-native/run_pipeline;单测/调试可覆盖)
 set -u
 
@@ -23,6 +24,7 @@ trap cleanup EXIT
 
 CAM_SIZE=${CAM_SIZE:-1920x1080}
 CAM_FPS=${CAM_FPS:-30}
+RAW_REC=${RAW_REC:-1}
 RTSP_URL=${RTSP_URL:-}
 RUN_BIN=${RUN_BIN:-$ROOT/build-native/run_pipeline}
 
@@ -41,10 +43,11 @@ child=0
 stop_child() {
   [ "$child" -gt 0 ] || return 0
   if kill -0 "$child" 2>/dev/null; then
-    log "停止录像进程 pid=$child(SIGTERM,等 mp4 收尾)"
+    log "停止录像进程 pid=$child(SIGTERM,等 mp4/原视频封装收尾)"
     kill -TERM "$child" 2>/dev/null
     local i
-    for i in $(seq 1 50); do kill -0 "$child" 2>/dev/null || break; sleep 0.1; done
+    # 等 20s:原视频(MJPG→mp4,-c copy)封装按文件大小可能要十几秒
+    for i in $(seq 1 200); do kill -0 "$child" 2>/dev/null || break; sleep 0.1; done
     if kill -0 "$child" 2>/dev/null; then
       log "SIGTERM 超时,改发 SIGINT"
       kill -INT "$child" 2>/dev/null
@@ -73,10 +76,12 @@ while :; do
 
   ts=$(date +%Y%m%d_%H%M%S)
   mp4=$OUT_DIR/field_$ts.mp4
+  rawjpg=$OUT_DIR/field_${ts}_raw.mjpg  # 原视频,MJPG 直存;收尾自动封装 field_${ts}_raw.mp4
   slog=$LOG_DIR/field_$ts.log
   args=(--config configs/pipeline.yaml --video "$dev" --cam-size "$CAM_SIZE" --cam-fps "$CAM_FPS" --out "$mp4")
+  [ "$RAW_REC" = 1 ] && args+=(--raw-out "$rawjpg")
   [ -n "$RTSP_URL" ] && args+=(--rtsp "$RTSP_URL")
-  log "摄像头 $dev 就绪,开始录像 -> $(basename "$mp4")"
+  log "摄像头 $dev 就绪,开始录像 -> $(basename "$mp4")$( [ "$RAW_REC" = 1 ] && echo " + 原视频 $(basename "$rawjpg")" )"
   t_start=$(date +%s)
   "$RUN_BIN" "${args[@]}" >"$slog" 2>&1 &
   child=$!
@@ -101,6 +106,11 @@ while :; do
   summary=$(grep -h '\[summary\]' "$slog" 2>/dev/null | tail -1)
   if [ -s "$mp4" ]; then
     ln -sfn "$(basename "$mp4")" "$OUT_DIR/last.mp4"
+    rawmp4=${rawjpg%.mjpg}.mp4
+    if [ "$RAW_REC" = 1 ] && [ -s "$rawmp4" ]; then
+      ln -sfn "$(basename "$rawmp4")" "$OUT_DIR/last_raw.mp4"
+      log "原视频已保存 $(basename "$rawmp4") ($(du -h "$rawmp4" | cut -f1))"
+    fi
     log "已保存 $(basename "$mp4") ($(du -h "$mp4" | cut -f1), ${dur}s)${summary:+ | $summary}"
     fast_fails=0
   else

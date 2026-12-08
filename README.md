@@ -5,6 +5,15 @@ MP4 或 UVC 摄像头 → MPP 硬解(NV12 dma-buf)→ FrameDispatcher → RGA le
 
 ## 版本
 
+- **v2.7.4** — 导航提示音:nav 事件驱动 3.5mm 耳机口(ES8388)播报,`AlertPlayer`
+  后台线程 fork/exec `aplay`,不阻塞管线;左/右偏移、走廊丢失、感知告警播中文女声
+  (macOS `say` 音色美佳 Meijia,闭眼可辨方向),STOP 为特斯拉式急促三连警示音
+  (优先,清空积压);直行不提示。音效由 `tools/gen_alert_tones.py` 生成
+  48kHz WAV(`assets/alerts/`),文件缺失/aplay 失败只降级无声。
+  配置 `audio: {enable, device, dir}`。
+- **v2.7.3** — UVC 原视频同步录制(`--raw-out` / `raw_out` / field_watch 默认开):摄像头原始 MJPG 帧在采集层直存(零转码零损画质),停止时自动 `ffmpeg -c copy` 封装同名 .mp4;写盘失败只停录制不断管线;field_watch 旁存 `*_raw.mjpg` → `*_raw.mp4`(`RAW_REC=0` 关闭)。修复 by-id 摄像头入口(`/dev/v4l/by-id/...-video-index0` 符号链接)被误判为 MP4 文件导致 `无法打开视频`。
+- **v2.7.2** — STOP 只判正前方:侧向障碍(即使 block_ratio 很高)改为偏移播报绕行,不再打断行走;障碍底边行的走廊区间以近端行走中心线为种子,路侧停车/另一片可行区不再误判挡路;`stop_block_ratio` 配置移除(block_ratio 仅保留日志)。
+- **v2.7.1** — 走廊区间“脚下连通域”选区:行扫描自底行起逐行吸附可行类连通段(优先重叠、缝隙上限 8% 内容宽),障碍底边行同规则并以障碍中心为种子;绿化带对面的零散路面不再拉偏偏移/宽度/占道比;直行死区再放宽 1.5 倍(2%→3% 帧宽)。
 - **v2.7.0** — 导航播报优化 + overlay 中文 + 底部方向指示器:直行死区放宽(0.8%→2% 帧宽),直行改为周期播报(`straight_repeat_ms` 默认 4s,首个有效直行帧立即播"保持直行"),道路偏移播报改为"向左前方偏移"/"向右前方偏移";FreeType 字形缓存加 UTF-8 解码 + CJK 字库自动探测(wqy-zenhei / Noto Sans CJK,`RKNN_FONT` 可覆盖),横幅随播报改中文并独立 36px 字号;无 CJK 字库时回退 ASCII 横幅;底部居中新增方向指示器(箭头按偏移倾斜 = 纠正方向,刻度绿带 = 直行死区,游标 = 当前 EMA 偏移,停止显示红色暂停图标)。
 - **v2.6.0** — 盲道导航 M3:LK 金字塔光流稳像(Y 平面 1/4 下采样 + 3 层金字塔 + 网格角点,中值位移 + 内点率过滤),seg 更新间隙按帧间位移外推走廊偏移,新结果做单帧跳变抑制/连续跳变接受;`test_nav` 增加光流与稳定器用例。
 - **v2.5.0** — 盲道导航 M2:空格子深度融合检测障碍(障碍底边行的走廊区间、侧向 ±8% 帧宽、占道比 block_ratio),近距(默认 ≤4m)正前方或横断走廊的障碍触发 STOP(CRITICAL),播报区分前/左/右;`test_nav` 增加障碍融合与 STOP 闭环用例。
@@ -53,11 +62,15 @@ bash tools/build_board.sh
 # yaml(det + pose + seg hybrid,seg 每 2 帧)
 ./build-native/run_pipeline --config configs/pipeline.yaml --out out/demo.mp4
 
-# UVC 摄像头(/dev/video0,MJPG 1920x1080@30fps;--video 以 /dev/video 开头自动切 UVC 源)
+# UVC 摄像头(/dev/video0 或 /dev/v4l/by-id/... 符号链接,MJPG 1920x1080@30fps;自动切 UVC 源)
 ./build-native/run_pipeline --config configs/pipeline.yaml --video /dev/video0 --out out/uvc.mp4
 # 摄像头参数
 ./build-native/run_pipeline --config configs/pipeline.yaml --video /dev/video0 \
   --cam-size 1920x1080 --cam-fps 30 --out out/uvc.mp4
+
+# 同时录制原视频(MJPG 直存,停止时自动封装 out/uvc_raw.mp4)
+./build-native/run_pipeline --config configs/pipeline.yaml --video /dev/video0 \
+  --out out/uvc.mp4 --raw-out out/uvc_raw.mjpg
 
 # MP4 文件
 ./build-native/run_pipeline \
@@ -81,6 +94,12 @@ bash tools/build_board.sh
 
 Ctrl-C 优雅停止:SIGINT → 500ms 内 poll 返回 false,正常收尾封装 mp4。
 
+**原视频同步录制**(`--raw-out out/raw.mjpg`,yaml 同名字段 `raw_out`):外部 ffmpeg 无法与管线
+同时打开同一个 UVC 设备(V4L2 独占),所以在采集层把摄像头原始 MJPG 帧直接写盘 —— 零转码、
+零画质损失,几乎不占 CPU。停止时自动执行
+`ffmpeg -framerate <fps> -f mjpeg -i raw.mjpg -c:v copy raw.mp4`,不重新编码。
+注意封装目标是"同基名 + .mp4",命名别和 `--out` 的成片重名(会覆盖);写盘失败(如磁盘满)只停录制、管线继续。
+
 ## 户外免键鼠自动录像
 
 无人值守外拍:开机后 `tools/field_watch.sh` 常驻等待 UVC 摄像头,插上后约 2s 自动开录,
@@ -98,7 +117,8 @@ tools/field_stop.sh     # 让当前录像收尾后退出;勿用 pkill -f field_w
 tools/install_field_boot.sh uninstall
 ```
 
-输出在 `out/field/`:`field_YYYYmmdd_HHMMSS.mp4`(每插一次一段)、`last.mp4`(最新一段软链)、
+输出在 `out/field/`:`field_YYYYmmdd_HHMMSS.mp4`(成片,每插一次一段)、`last.mp4`(最新成片软链)、
+`field_*_raw.mjpg` → `field_*_raw.mp4`(原视频,默认开;`last_raw.mp4` 软链;`RAW_REC=0` 关闭)、
 `logs/field_*.log`(管线日志,尾部含 `[summary] frames=...`)、`watch.log`(看守日志)。
 摄像头选择优先 `/dev/v4l/by-id/*-video-index0`,否则 `/dev/video0..9`;可用 `CAM_DEV` 指定。
 分辨率/帧率/输出目录/可选推流用 `CAM_SIZE`(默认 1920x1080)、`CAM_FPS`(30)、`OUT_DIR`、
@@ -176,7 +196,10 @@ Post 阶段转成 uint16 厘米图(0 = 无效)并带上该模型的 letterbox。
 
 `nav.enable: true` 时,decode_loop 在有结果更新的帧上内联跑决策层(纯 CPU,<0.2ms):
 取 seg 模型类别图(只扫 letterbox 内容区,排除 padding),从画面中部到底部采 10 行,
-按 `path_class` 找走廊中心线;最近 `rows` 个采样行至少 `min` 行命中才算走廊存在。
+按 `path_class` 找走廊中心线。每行只取“脚下连通域”那一段:自底行(种子取画面中心附近)
+向远行逐行吸附,优先与下行区间重叠的连通段,否则只接受缝隙 ≤ 8% 内容宽的最近段——
+绿化带对面、不连通的零散路面不会把区间拉宽/偏移带偏。最近 `rows` 个采样行至少
+`min` 行命中才算走廊存在。
 偏移量(帧宽归一化)过 EMA 后双阈值判直行/偏移;走廊丢失、近距阻挡、感知无效
 都走时间基滞回(进入快/退出慢,与帧率无关)。事件(中文)打到 stdout:正常时按
 `straight_repeat_ms` 周期播报"保持直行"(首个有效直行帧立即播),道路不居中播
@@ -187,11 +210,12 @@ Post 阶段转成 uint16 厘米图(0 = 无效)并带上该模型的 letterbox。
 指定字体文件。
 
 M2 障碍融合(`obstacle_fuse.h`):各检测模型的框(pose 关键点跳过)按底边行映射进
-走廊类别图,取该行走廊区间(被障碍自身像素遮挡时向上探 8 行),算侧向
+走廊类别图,取该行走廊区间(连通段规则同上,种子=近端行走中心线;被障碍自身像素
+遮挡时向上探 8 行),算侧向
 (bbox 中心相对走廊中心,±`obstacle_side_thresh` 帧宽内算正前方)与占道比
-(`block_ratio` = bbox 与走廊交叠宽 / 走廊宽)。距离取 depth 模型的 `Det::dist`(米),
-按近→远保留最多 4 个。`dist ≤ stop_dist_m` 且(正前方 或 `block_ratio ≥ stop_block_ratio`)
-→ STOP,播报区分前方/左侧/右侧。
+(`block_ratio` = bbox 与走廊交叠宽 / 走廊宽,仅记录日志)。距离取 depth 模型的
+`Det::dist`(米),按近→远保留最多 4 个。`dist ≤ stop_dist_m` 且正前方 → STOP;
+侧向障碍只走偏移播报(绕行),不停止。
 
 M3 光流稳像(`flow_lk.h` + `offset_stab.h`):decode 线程每帧对源帧 Y 平面
 (1/`scale` 下采样)→ 3 层金字塔 → 网格角点 LK,取全局位移中值 + 内点率
@@ -205,6 +229,8 @@ M3 光流稳像(`flow_lk.h` + `offset_stab.h`):decode 线程每帧对源帧 Y �
 绿(直行)/ 琥珀(轻偏)/ 橙红(强偏,|offset|>strong)/ 红(停止,暂停图标)。
 下缘刻度带:绿段 = 直行死区,白线 = 满量程 ±15% 帧宽,游标 = 当前偏移
 (死区内贴中心)。跟随箭头方向微调即可回到走廊中心的安全路线。
+画面上另标出近端参考点:该采样行的走廊区间线 + 区间中点靶标(原始值,未过
+稳像/EMA),可一眼核对扫描取的是哪一行、点落在哪(最近行贴底时整体上移半个靶标以免裁切)。
 
 ```yaml
 nav:
@@ -213,11 +239,10 @@ nav:
   path_class: 0           # 盲道类别 id(可行道路)
   rows: {top: 0.50, bottom: 1.00}     # 采样行带(眼镜相机前视,近场从画面中部起)
   corridor_check: {rows: 3, min: 2}   # k-of-n 走廊存在判定
-  offset: {deadband: 0.02, strong: 0.05, ema: 0.35}  # 直行死区 2% 帧宽(放宽),>5% 强偏
+  offset: {deadband: 0.03, strong: 0.05, ema: 0.35}  # 直行死区 3% 帧宽(再放宽 1.5×),>5% 强偏
   hysteresis: {lost_enter_ms: 500, lost_exit_ms: 300, stop_enter_ms: 200, stop_exit_ms: 600}
   announce: {min_interval_ms: 1800, stop_repeat_ms: 3000, straight_repeat_ms: 4000, invalid_warn_ms: 2000}
-  stop_dist_m: 4.0          # 障碍距离 <= 此值且挡路 -> STOP(起步 4m,联调校准)
-  stop_block_ratio: 0.5     # 障碍占走廊宽 >= 此比例视为挡路(宽障碍横断)
+  stop_dist_m: 4.0          # 正前方障碍 <= 此距离 -> STOP;侧向障碍只提示偏移
   obstacle_side_thresh: 0.08  # |障碍中心-走廊中心| <= 帧宽*此值 -> 正前方
   stab: {enable: true, scale: 4, levels: 3, inlier_min: 0.40, max_disp_norm: 0.25,
          jump: 0.06, accept: 0.6}   # M3 LK 光流稳像
@@ -229,6 +254,32 @@ nav:
 单测:`test_nav`(扫描中心/偏移、letterbox 映射、k-of-n、障碍融合侧向+占道比+STOP 闭环、
 转向分级、丢失/停止滞回、感知告警、防抖、播报节流、光流平移恢复/无效判定、
 偏移外推/跳变抑制/抖动收敛、指示器绘制与颜色分级)。
+
+### 提示音(耳机口)
+
+nav 事件同时驱动 3.5mm 耳机口播报(`audio.enable: true`,板载 ES8388 声卡,无喇叭时用耳机):
+
+| 事件 | 播报 | 文件 |
+| --- | --- | --- |
+| STOP 停止 | 特斯拉式紧急警示音:2.7kHz 三连急响 ×2 组,队列优先 | `stop.wav` |
+| 向左前方偏移 | 女声"向左前方" | `veer_left.wav` |
+| 向右前方偏移 | 女声"向右前方" | `veer_right.wav` |
+| 无盲道(走廊丢失) | 女声"盲道丢失，请注意" | `lost.wav` |
+| 感知告警 | 女声"感知异常，请小心" | `sensor_warn.wav` |
+
+直行不发音(否则全程出声)。播放走后台线程 + `aplay -D <device> -q <wav>`,
+不阻塞 decode;STOP 会清空积压立即播,其余最多积压 3 条丢旧。
+重新生成音效:`python3 tools/gen_alert_tones.py`(macOS;语音用 `say` 音色美佳 Meijia,
+`afconvert` 转 WAV 并 `ffmpeg` 去首尾静音,STOP 为程序合成;板上只播放现成文件)。
+设备串默认按声卡名 `plughw:CARD=rockchipes8388,DEV=0`(`aplay -l` 可查);
+文件缺失或 aplay 失败只在启动/首次失败时打日志,管线继续跑。
+
+```yaml
+audio:
+  enable: true
+  device: plughw:CARD=rockchipes8388,DEV=0
+  dir: assets/alerts
+```
 
 ## 已知约束
 

@@ -8,7 +8,10 @@
 // 流程:poll INPUT → 挂 packet+frame → enqueue → poll OUTPUT → 取帧。
 // 输入/输出缓冲均为 DRM dma-buf(普通内存会被内核 mpp_service 拒绝)。
 #include <atomic>
+#include <cctype>
 #include <cerrno>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <deque>
@@ -114,6 +117,16 @@ class UvcMjpegDecoder : public FrameSource {
 
     LOGI("uvc: %s MJPG %dx%d %.0ffps(task 接口 DRM dma-buf 硬解 NV12)\n",
          dev.c_str(), width_, height_, fps_);
+
+    if (!raw_path_.empty()) {
+      rawf_ = fopen(raw_path_.c_str(), "wb");
+      if (!rawf_) {
+        LOGE("[uvc] 原流录制打开失败,继续无原片: %s (%s)\n", raw_path_.c_str(), strerror(errno));
+      } else {
+        setvbuf(rawf_, nullptr, _IOFBF, 4 << 20);
+        LOGI("[uvc] 原流录制 -> %s (MJPG 直存,收尾自动封装同名 .mp4)\n", raw_path_.c_str());
+      }
+    }
     return true;
   }
 
@@ -148,6 +161,17 @@ class UvcMjpegDecoder : public FrameSource {
       if (bytes == 0 || bytes > kInBufSize) {
         qbuf(idx);
         continue;
+      }
+      // 原视频录制:摄像头原始 MJPG 帧直存(零转码零损失);写失败只停录制,不断管线
+      if (rawf_) {
+        if (fwrite(bufs_[idx].data, 1, bytes, rawf_) == bytes) {
+          ++raw_frames_;
+          raw_bytes_ += (long long)bytes;
+        } else {
+          LOGE("[uvc] 原流写盘失败,停止录制(已录 %ld 帧): %s\n", raw_frames_, strerror(errno));
+          fclose(rawf_);
+          rawf_ = nullptr;
+        }
       }
       memcpy(mpp_buffer_get_ptr(pkt_buf_), bufs_[idx].data, bytes);
       if (qbuf(idx) != 0) return false;  // 摄像头缓冲归还失败,别再继续
@@ -201,6 +225,9 @@ class UvcMjpegDecoder : public FrameSource {
   }
 
   void request_stop() override { stop_ = true; }
+
+  // 原视频录制:UVC 采集的 MJPG 帧原样落盘,close() 时用 ffmpeg -c copy 封装成 mp4
+  void set_raw_out(const std::string& p) { raw_path_ = p; }
 
   double fps() const override { return fps_; }
   int width() const override { return width_; }
@@ -261,7 +288,49 @@ class UvcMjpegDecoder : public FrameSource {
     q_.push_back(d);
   }
 
+  // 收尾:裸 MJPG 流封装成同名 mp4(-c:v copy,不重编码、不损画质)
+  void finalize_raw() {
+    const long frames = raw_frames_;
+    const long long bytes = raw_bytes_;
+    raw_frames_ = 0;
+    raw_bytes_ = 0;
+    if (frames <= 0) {
+      LOGI("[uvc] 原流未录到帧,跳过封装\n");
+      return;
+    }
+    std::string mp4 = raw_path_;
+    const auto dot = mp4.find_last_of('.');
+    std::string ext = dot == std::string::npos ? "" : mp4.substr(dot + 1);
+    for (auto& c : ext) c = (char)std::tolower((unsigned char)c);
+    if (ext == "mjpg" || ext == "mjpeg")
+      mp4 = mp4.substr(0, dot) + ".mp4";
+    else
+      mp4 += ".mp4";
+    const double fps = fps_ > 1 ? fps_ : 30.0;
+    char cmd[1600];
+    snprintf(cmd, sizeof(cmd),
+             "ffmpeg -y -loglevel warning -framerate %.3f -f mjpeg -i '%s' -c:v copy '%s'",
+             fps, raw_path_.c_str(), mp4.c_str());
+    if (raw_path_.find('\'') != std::string::npos || mp4.find('\'') != std::string::npos) {
+      LOGE("[uvc] 路径含单引号,跳过自动封装;手动: %s\n", cmd);
+      return;
+    }
+    LOGI("[uvc] 原流收尾: %ld 帧 %.1fMB,封装 -> %s\n", frames,
+         (double)bytes / (1024.0 * 1024.0), mp4.c_str());
+    const int rc = system(cmd);
+    if (rc != 0)
+      LOGE("[uvc] 原流封装失败 rc=%d;手动重试: %s\n", rc, cmd);
+    else
+      LOGI("[uvc] 原视频已保存: %s\n", mp4.c_str());
+  }
+
   void close() {
+    if (rawf_) {
+      fflush(rawf_);
+      fclose(rawf_);
+      rawf_ = nullptr;
+      finalize_raw();
+    }
     if (fd_ >= 0) {
       v4l2_buf_type t = V4L2_BUF_TYPE_VIDEO_CAPTURE;
       ioctl(fd_, VIDIOC_STREAMOFF, &t);
@@ -288,6 +357,10 @@ class UvcMjpegDecoder : public FrameSource {
   int nbuf_ = 0;
   std::vector<CamBuf> bufs_;
   std::deque<DecodedFrame> q_;
+  std::string raw_path_;  // 非空 = 原流录制(MJPG 直存)
+  FILE* rawf_ = nullptr;
+  long raw_frames_ = 0;
+  long long raw_bytes_ = 0;
   MppCtx ctx_ = nullptr;
   MppApi* mpi_ = nullptr;
   MppBufferGroup pkt_grp_ = nullptr, frm_grp_ = nullptr;
