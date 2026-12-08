@@ -181,7 +181,8 @@ class NavDecision {
 
   static bool is_blocking(const NavObstacle& o, const NavConfig& c) {
     if (o.dist_m < 0.f || o.dist_m > c.stop_dist_m) return false;
-    return o.side == NavSide::Center || o.block_ratio >= c.stop_block_ratio;
+    // 只有正前方(行走中心线附近)才 STOP;侧向障碍用偏移播报绕行,不打断行走
+    return o.side == NavSide::Center;
   }
 
   const NavObstacle* primary_stop(const NavPerception& p) const {

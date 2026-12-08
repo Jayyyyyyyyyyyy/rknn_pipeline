@@ -48,6 +48,11 @@ static void test_scan_center_shift() {
   CHECK(r.rows_valid == 10);
   CHECK(near(r.offset_norm, 0.f));
   CHECK(near(r.width_norm, 41.f / 200.f));
+  // 参考点原始值:区间中点/端点/采样行
+  CHECK(near(r.center_norm, 0.5f));
+  CHECK(near(r.lo_norm, 0.4f));
+  CHECK(near(r.hi_norm, 0.6f));
+  CHECK(near(r.near_y_norm, 1.f));
 
   std::vector<uint8_t> ml(200 * 200, 2);
   fill_rect(ml, 200, 40, 100, 80, 199, 1);
@@ -55,6 +60,7 @@ static void test_scan_center_shift() {
   auto rl = nav_scan_path(vl, 1, 0.5f, 1.0f, 3, 2);
   CHECK(rl.corridor_found);
   CHECK(near(rl.offset_norm, -0.2f));  // 中心 60 -> 60/200-0.5
+  CHECK(near(rl.center_norm, 0.3f));
 
   // 用错类别扫描 -> 找不到
   auto r0 = nav_scan_path(v, 0, 0.5f, 1.0f, 3, 2);
@@ -77,6 +83,9 @@ static void test_scan_letterbox() {
   CHECK(r.corridor_found);
   CHECK(near(r.offset_norm, 0.f));                 // 中心 320 -> 原图 960 = 画面中心
   CHECK(near(r.width_norm, 141.f * 3.f / 1920.f));  // mask 141px / (1/3) = 423 原图像素
+  CHECK(near(r.center_norm, 0.5f));
+  CHECK(near(r.lo_norm, 750.f / 1920.f, 2e-4f));   // (250-0)*3/1920
+  CHECK(near(r.hi_norm, 1170.f / 1920.f, 2e-4f));  // (390)*3/1920
 
   // 只在 padding 里画道路 -> 内容区扫描应忽略
   std::vector<uint8_t> mp(640 * 640, 0);
@@ -98,12 +107,38 @@ static void test_scan_kofn() {
   CHECK(ra.corridor_found);
   CHECK(ra.rows_valid >= 2);
   CHECK(ra.near_row == 1);  // 最近有效行是 i=1(row 189)
+  CHECK(near(ra.near_y_norm, 17.f / 18.f, 3e-3f));  // 1.0 - 0.5/9
 
   std::vector<uint8_t> b(200 * 200, 0);
   fill_rect(b, 200, 80, 0, 120, 180, 1);  // 采样行 199/189 无效,178 有效 -> k-of-n 失败
   auto vb = id_view(b, 200, 200);
   auto rb = nav_scan_path(vb, 1, 0.5f, 1.0f, 3, 2);
   CHECK(!rb.corridor_found);
+}
+
+// ── 3b) 连通域吸附:绿化带对面的零散路面不参与区间/误差 ──
+static void test_scan_connected_region() {
+  std::vector<uint8_t> m(200 * 200, 0);
+  fill_rect(m, 200, 80, 0, 120, 199, 1);  // 脚下主走廊(中心 100)
+  fill_rect(m, 200, 10, 0, 30, 199, 1);   // 远处另一块可行区,与主走廊断开
+  auto v = id_view(m, 200, 200);
+  auto r = nav_scan_path(v, 1, 0.5f, 1.0f, 3, 2);
+  CHECK(r.corridor_found);
+  CHECK(r.rows_valid == 10);         // 每行都能吸到主走廊
+  CHECK(near(r.center_norm, 0.5f));  // 不被 10..30 拉偏
+  CHECK(near(r.offset_norm, 0.f));
+  CHECK(near(r.lo_norm, 0.4f) && near(r.hi_norm, 0.6f));
+  CHECK(near(r.width_norm, 41.f / 200.f));
+
+  // 底行多段时按画面中心选种子:取"脚下"那块
+  std::vector<uint8_t> ms(200 * 200, 0);
+  fill_rect(ms, 200, 20, 0, 50, 199, 1);    // 左远块(中心 35)
+  fill_rect(ms, 200, 120, 0, 160, 199, 1);  // 脚下块(中心 140)
+  auto vs = id_view(ms, 200, 200);
+  auto rs = nav_scan_path(vs, 1, 0.5f, 1.0f, 3, 2);
+  CHECK(rs.corridor_found);
+  CHECK(near(rs.center_norm, 0.7f));
+  CHECK(near(rs.lo_norm, 0.6f) && near(rs.hi_norm, 0.8f));
 }
 
 // ── 决策辅助 ──
@@ -226,14 +261,14 @@ static void test_decision_stop() {
   d.update(perc(t, 0.f), &e);
   CHECK(d.state() == NavState::Straight);
 
-  // 宽障碍:bbox 中心偏出正前方,但 block_ratio 达标 -> 也 STOP
+  // 侧向障碍(即使 block_ratio 很高)不 STOP:交给偏移播报绕行
   NavDecision d2(c);
   auto p = perc(0, 0.f);
   p.obstacle_count = 1;
-  p.obstacles[0] = mk_ob(1.2f, NavSide::Left, 0.6f);
+  p.obstacles[0] = mk_ob(1.2f, NavSide::Left, 0.9f);
   bool got = false;
-  for (int i = 0; i < 30 && !got; ++i) got = d2.update(p, &e), p.t_us += 33333;
-  CHECK(got && e.state == NavState::Stop);
+  for (int i = 0; i < 30; ++i) got = d2.update(p, &e) || got, p.t_us += 33333;
+  CHECK(!got && d2.state() == NavState::Straight);
 
   // 远障碍(dist > stop_dist)不触发
   NavDecision d3(c);
@@ -361,6 +396,19 @@ static void test_row_span() {
   auto so = nav_row_span(vo, 1, 1.0f);
   CHECK(so.found);
   CHECK(near(so.center_norm(), 0.5f));
+
+  // 连通段:同行的远处零散路面不把 corridor 撑宽;参考点落在那段时才取那段
+  std::vector<uint8_t> mc(200 * 200, 0);
+  fill_rect(mc, 200, 80, 0, 120, 199, 1);
+  fill_rect(mc, 200, 0, 0, 30, 199, 1);
+  auto vc = id_view(mc, 200, 200);
+  auto sc = nav_row_span(vc, 1, 1.0f);
+  CHECK(sc.found);
+  CHECK(near(sc.lo_norm, 0.4f) && near(sc.hi_norm, 0.6f));
+  CHECK(near(sc.width_norm(), 0.2f));
+  auto sr = nav_row_span(vc, 1, 1.0f, 0.1f);
+  CHECK(sr.found);
+  CHECK(near(sr.lo_norm, 0.f) && near(sr.hi_norm, 0.15f));
 }
 
 static Det mk_det(float x1, float y1, float x2, float y2, float dist, int cls) {
@@ -406,6 +454,20 @@ static void test_fuse_obstacles() {
   // 空探测列表 / 无效视图兜底
   std::vector<Det> none;
   CHECK(nav_fuse_obstacles(v, 1, none, scan, 0.08f, obs, 4) == 0);
+}
+
+// ── 11b) 障碍在另一片可行区(路侧停车):以脚下走廊为准,不算挡路 ──
+static void test_fuse_other_region() {
+  std::vector<uint8_t> m(200 * 200, 2);
+  fill_rect(m, 200, 80, 0, 120, 199, 1);  // 脚下走廊
+  fill_rect(m, 200, 0, 0, 30, 199, 1);    // 与其不连通的另一片可行类区域
+  auto v = id_view(m, 200, 200);
+  auto scan = nav_scan_path(v, 1, 0.5f, 1.0f, 3, 2);
+  CHECK(scan.corridor_found);
+  std::vector<Det> dets;
+  dets.push_back(mk_det(0, 150, 30, 195, 3.0f, 5));  // 停在那片区域的车
+  NavObstacle obs[4];
+  CHECK(nav_fuse_obstacles(v, 1, dets, scan, 0.08f, obs, 4) == 0);
 }
 
 // ── 12) 融合 -> 决策闭环:正前方 1.2m 触发 STOP;右侧占道 0.25m 不触发 ──
@@ -556,19 +618,27 @@ static void test_nav_indicator() {
   for (uint8_t b : buf) nz += b != 0;
   CHECK(nz == 0);
 
-  // 直行:箭头立正为绿色,游标贴中心
+  // 直行:箭头立正为绿色,游标贴中心;附参考点(区间线 + 白芯靶标)
   NavIndicator ni;
   ni.show = true;
   ni.state = NavState::Straight;
   ni.offset = 0.01f;  // 死区内:箭头仍回正
+  ni.point_valid = true;
+  ni.point_x = 0.5f;
+  ni.point_y = 0.5f;
+  ni.row_lo = 0.40f;
+  ni.row_hi = 0.60f;
   rgba_draw_nav_indicator(v, ni);
   CHECK(is_green(at(cx, y0 + 50 - 1 - 18)));  // 箭杆(中心上方)
   CHECK(is_white(at(cx, bar_y + 1)));         // 游标白芯在中心
+  CHECK(is_white(at(w / 2, h / 2)));          // 参考点白芯
+  CHECK(is_green(at((int)std::lround(0.40f * (w - 1)), h / 2)));  // 区间线左端
   CHECK(count_if(is_orange, 0, w) == 0);
   CHECK(count_if(is_green, 0, w) > 500);
 
   // 右偏强(>strong):箭头右倾 + 橙红,游标明显在中心右侧
   std::fill(buf.begin(), buf.end(), 0);
+  ni.point_valid = false;
   ni.state = NavState::VeerRight;
   ni.offset = 0.12f;
   rgba_draw_nav_indicator(v, ni);
@@ -603,6 +673,7 @@ int main() {
   test_scan_center_shift();
   test_scan_letterbox();
   test_scan_kofn();
+  test_scan_connected_region();
   test_decision_levels();
   test_decision_lost_hysteresis();
   test_decision_stop();
@@ -612,6 +683,7 @@ int main() {
   test_decision_straight_repeat();
   test_row_span();
   test_fuse_obstacles();
+  test_fuse_other_region();
   test_fuse_stop_integration();
   test_flow_lk();
   test_offset_stab();

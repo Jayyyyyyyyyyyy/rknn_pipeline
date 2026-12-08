@@ -3,9 +3,9 @@
 // 纯头文件(只依赖 Det/Letterbox/path_scan),x86 免链接单测,depth_agg.h 同思路。
 //
 // 语义移植自 yolo_deploy/nav v4:
-//   - 侧向:bbox 中心 vs 障碍底边行的走廊中心,|偏移| ≤ 帧宽×side_thresh 算正前方
-//   - block_ratio:障碍底边行处 bbox 与走廊区间的交叠宽 / 走廊宽,
-//     用来发现"bbox 中心偏出正前方、但把走廊横断大半"的宽障碍物
+//   - 侧向:bbox 中心 vs 障碍底边行(我脚下走廊)的中心,|偏移| ≤ 帧宽×side_thresh 算正前方
+//   - block_ratio:障碍底边行处 bbox 与走廊区间的交叠宽 / 走廊宽;
+//     仅记录用于日志/调试(STOP 只看正前方,侧向障碍用偏移播报绕行)
 // 与旧实现的差异:距离用 depth 模型米制(Det::dist),排序按距离而非 bbox 底边 y;
 // 旧版"bbox 内 8x8 网格道路像素占比"过滤不再需要 —— 交叠/正前方判定已覆盖。
 #include <algorithm>
@@ -24,6 +24,9 @@ inline int nav_fuse_obstacles(const PathMaskView& v, int path_class,
   const int src_w = v.lb.src_w > 0 ? v.lb.src_w : v.w;
   const int src_h = v.lb.src_h > 0 ? v.lb.src_h : v.h;
   if (src_w <= 0 || src_h <= 0) return 0;
+  // 障碍是否挡路,以"我脚下的走廊"为基准:种子用近端行走中心线,而不是障碍中心
+  // (否则停在另一片可行区上的障碍会吸附到它自己那片,block_ratio 虚高)
+  const float ref_c = scan.corridor_found ? scan.center_norm : 0.5f;
   const float fallback_c = scan.corridor_found ? 0.5f + scan.offset_norm : 0.5f;
 
   NavObstacle cand[16];
@@ -35,7 +38,7 @@ inline int nav_fuse_obstacles(const PathMaskView& v, int path_class,
     const float yb = std::clamp(d.y2 / src_h, 0.f, 1.f);
     const float cx = (x1 + x2) * 0.5f;
 
-    const PathRowSpan span = nav_row_span(v, path_class, yb);
+    const PathRowSpan span = nav_row_span(v, path_class, yb, ref_c);
     const float corr_c = span.found ? span.center_norm() : fallback_c;
     float block = 0.f;
     if (span.found) {
@@ -49,6 +52,7 @@ inline int nav_fuse_obstacles(const PathMaskView& v, int path_class,
         off < -side_thresh ? NavSide::Left : (off > side_thresh ? NavSide::Right : NavSide::Center);
     o.dist_m = d.dist;
     o.block_ratio = block;
+    o.cx_norm = cx;
     o.cls = d.cls;
     // 贴边且不与走廊交叠的忽略(不挡路,不占决策名额)
     if (block <= 0.f && o.side != NavSide::Center) continue;

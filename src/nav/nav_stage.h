@@ -54,6 +54,11 @@ class NavStage {
       perc_.corridor_found = s.corridor_found;
       perc_.offset_norm = s.offset_norm;
       perc_.width_norm = s.width_norm;
+      perc_.point_valid = s.corridor_found;
+      perc_.point_x = s.center_norm;
+      perc_.point_y = s.near_y_norm;
+      perc_.row_lo = s.lo_norm;
+      perc_.row_hi = s.hi_norm;
       // M3:同一 seg 结果在间隙帧上用光流外推;新结果融合并抑制跳变
       if (cfg_.stab.enable) {
         if (r->frame_seq != last_seg_seq_) {

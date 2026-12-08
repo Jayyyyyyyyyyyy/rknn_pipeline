@@ -3,6 +3,8 @@
 //   箭头:直行时朝上(绿);偏移时朝偏移侧上方倾斜(琥珀=轻偏,橙红=强偏);
 //   刻度:绿带 = 直行死区,游标位置 = 当前 EMA 偏移(满量程 ±span 帧宽);
 //   停止:红色暂停图标。纯 CPU 画进 overlay BGRA 层,随 RGA 一次 SRC_OVER 混合。
+// point_* 有效时另画"近端参考点":该采样行的走廊区间线 + 区间中点靶标(原始值,
+// 未过稳像/EMA),用于肉眼核对扫描取点位置。
 #include <algorithm>
 #include <cmath>
 #include <utility>
@@ -14,8 +16,12 @@ struct NavIndicator {
   bool show = false;
   NavState state = NavState::Straight;
   float offset = 0.f;      // EMA 偏移(帧宽归一化,右正)
-  float deadband = 0.02f;  // 直行死区(绿带;死区内箭头回正)
+  float deadband = 0.03f;  // 直行死区(绿带;死区内箭头回正),与 NavConfig 默认一致
   float strong = 0.05f;    // 强偏阈值(颜色分级)
+  // 近端走廊参考点原始值(原图归一化,未过稳像):区间线 + 中点靶标
+  bool point_valid = false;
+  float point_x = 0.f, point_y = 0.f;
+  float row_lo = 0.f, row_hi = 0.f;
 };
 
 inline void rgba_draw_nav_indicator(const RgbaView& im, const NavIndicator& ni) {
@@ -98,4 +104,23 @@ inline void rgba_draw_nav_indicator(const RgbaView& im, const NavIndicator& ni) 
   const int kr = px(10.f);
   rgba_circle(im, kx, bar_y + px(1.f), kr, accent);
   rgba_circle(im, kx, bar_y + px(1.f), std::max(1, kr - px(3.f)), Bgra{240, 240, 240, 230});
+
+  // 近端参考点:该采样行走廊区间线 + 区间中点靶标(原始值,与平滑后的指示器对照)
+  if (ni.point_valid) {
+    const int xl = std::clamp((int)std::lround(ni.row_lo * (im.w - 1)), 0, im.w - 1);
+    const int xr = std::clamp((int)std::lround(ni.row_hi * (im.w - 1)), 0, im.w - 1);
+    const int pxx = std::clamp((int)std::lround(ni.point_x * (im.w - 1)), 0, im.w - 1);
+    // 最近采样行常贴底边:整体上移半个靶标,保证区间线和圆环完整可见
+    const int pyy = std::min(std::clamp((int)std::lround(ni.point_y * (im.h - 1)), 0, im.h - 1),
+                             im.h - 1 - px(11.f));
+    if (xr > xl) {
+      rgba_fill(im, xl, pyy - px(2.f), xr + 1, pyy + px(2.f), Bgra{0, 0, 0, 110});
+      rgba_fill(im, xl, pyy - px(1.f), xr + 1, pyy + px(1.f), accent);
+      rgba_fill(im, xl - px(1.f), pyy - px(8.f), xl + px(2.f), pyy + px(8.f), accent);
+      rgba_fill(im, xr - px(1.f), pyy - px(8.f), xr + px(2.f), pyy + px(8.f), accent);
+    }
+    rgba_circle(im, pxx, pyy, px(11.f), Bgra{0, 0, 0, 120});
+    rgba_circle(im, pxx, pyy, px(8.f), accent);
+    rgba_circle(im, pxx, pyy, px(3.f), Bgra{255, 255, 255, 255});
+  }
 }

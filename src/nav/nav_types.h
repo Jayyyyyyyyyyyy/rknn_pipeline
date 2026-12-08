@@ -15,7 +15,7 @@ struct NavConfig {
   int check_rows = 3, check_min = 2;
 
   // 转向阈值(帧宽归一化):|offset| < deadband 直行;deadband~strong 轻偏;>strong 强偏
-  float deadband = 0.02f;
+  float deadband = 0.03f;  // 直行区放宽:原 0.02 的 1.5 倍
   float strong = 0.05f;
   float ema_alpha = 0.35f;
 
@@ -29,9 +29,9 @@ struct NavConfig {
   int straight_repeat_ms = 4000;     // 直行周期重播(0=关闭;首个有效直行帧立即播报)
   int invalid_warn_ms = 2000;        // 感知连续无效超时 -> 一次告警
 
-  // STOP 判据(M2 障碍融合填充 obstacles)
+  // STOP 判据(M2 障碍融合填充 obstacles):仅正前方近距障碍停止;
+  // 侧向障碍只参与偏移播报(绕行),block_ratio 仅记录在日志里
   float stop_dist_m = 4.0f;          // 障碍距离 <= 此值才算近距(起步 4m,联调校准)
-  float stop_block_ratio = 0.50f;    // 挡路:正前方 或 占走廊宽 >= 此比例
   float obstacle_side_thresh = 0.08f;  // |障碍中心-走廊中心| ≤ 帧宽*此值 → 正前方
 
   // seg 结果最大新鲜度(ms),超过视为感知无效
@@ -57,6 +57,7 @@ struct NavObstacle {
   NavSide side = NavSide::None;
   float dist_m = -1.f;      // 距离(米,深度众数);<0 = 未知
   float block_ratio = 0.f;  // 障碍底边行:bbox 与走廊交叠宽 / 走廊宽
+  float cx_norm = 0.f;      // bbox 中心 x(帧宽归一化),STOP 原因日志用
   int cls = -1;
 };
 
@@ -67,6 +68,10 @@ struct NavPerception {
   bool corridor_found = false;
   float offset_norm = 0.f;  // 近端中心线相对画面中心(帧宽归一化,右正)
   float width_norm = 0.f;   // 近端走廊宽(帧宽归一化)
+  // 近端参考点原始值(未过稳像/EMA),overlay 可视化用
+  bool point_valid = false;
+  float point_x = 0.f, point_y = 0.f;   // 区间中点(原图归一化)
+  float row_lo = 0.f, row_hi = 0.f;     // 该行走廊区间(原图归一化 x)
   int obstacle_count = 0;
   NavObstacle obstacles[4];  // obstacle_fuse.h 填充,按距离近->远
 };
