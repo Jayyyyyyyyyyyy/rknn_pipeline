@@ -1,4 +1,4 @@
-// depth 聚合单测:框内深度众数 + letterbox 映射 + 无效值处理。
+// depth 聚合单测:框内最近深度面 + letterbox 映射 + 无效值处理。
 // depth_agg.h 是纯头文件(只依赖 Det/Letterbox),不需要 RKNN/MPP 即可编译运行。
 #include <cmath>
 #include <cstdio>
@@ -52,12 +52,19 @@ static void test_letterbox() {
   CHECK(near(box_depth_meters(dv, 0, 0, 20, 20), 9.99f));
 }
 
-// 3) 众数而不是均值:近处背景面积占优,远处前景小块不拉偏
-static void test_mode_not_mean() {
-  std::vector<uint16_t> buf(100 * 100, 100);  // 1m 占 80%
-  fill_rect(buf, 100, 0, 80, 99, 99, 400);    // 4m 占 20%
+// 3) 取"最近且占比足够"的深度面,而不是众数/均值:
+//    近处障碍只占 20% 时仍报近处 —— 众数会返回 4m 的背景,漏掉 STOP
+static void test_nearest_surface() {
+  std::vector<uint16_t> buf(100 * 100, 400);  // 4m 背景占 80%
+  fill_rect(buf, 100, 0, 80, 99, 99, 150);    // 1.5m 障碍占 20%
   auto dv = view(buf, 100, 100);
-  CHECK(near(box_depth_meters(dv, 0, 0, 99, 99), 1.0f));
+  CHECK(near(box_depth_meters(dv, 0, 0, 99, 99), 1.5f));
+
+  // 零星近点(<8% 且 <8 个样本)不拉近:2% 的 0.5m + 98% 的 5m -> 5m
+  std::vector<uint16_t> b2(100 * 100, 500);
+  fill_rect(b2, 100, 0, 0, 13, 13, 50);
+  auto dv2 = view(b2, 100, 100);
+  CHECK(near(box_depth_meters(dv2, 0, 0, 99, 99), 5.0f));
 }
 
 // 4) 0 = 无效:全 0 / 有效像素太少都返回 -1
@@ -83,20 +90,19 @@ static void test_large_box() {
   CHECK(near(box_depth_meters(dv, 0, 0, 639, 639), 1.23f));
 }
 
-// 6) 连续值分桶:两个深度面各占一半时,结果落在某个面的均值附近
+// 6) 两个深度面各占一半:固定分桶下取近的那个面
 static void test_continuous_buckets() {
   std::vector<uint16_t> buf(200 * 200, 0);
   fill_rect(buf, 200, 0, 0, 199, 99, 500);    // 5.00m
   fill_rect(buf, 200, 0, 100, 199, 199, 800); // 8.00m
   auto dv = view(buf, 200, 200);
-  const float d = box_depth_meters(dv, 0, 0, 199, 199);
-  CHECK(near(d, 5.0f) || near(d, 8.0f));
+  CHECK(near(box_depth_meters(dv, 0, 0, 199, 199), 5.0f));
 }
 
 int main() {
   test_uniform();
   test_letterbox();
-  test_mode_not_mean();
+  test_nearest_surface();
   test_invalid();
   test_large_box();
   test_continuous_buckets();

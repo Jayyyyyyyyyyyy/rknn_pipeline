@@ -4,8 +4,9 @@
 // 深度图像素值 = 厘米,0 = 无效;DepthView::lb 是深度模型自己的 letterbox
 // (原图坐标 -> 模型输入坐标),检测框是原图坐标,所以先经 lb 映射再采样。
 //
-// 框内取"深度众数":连续深度值先按 min~max 分 64 桶,取样本最多的桶的均值。
-// 单一均值会被框内的背景/遮挡拉偏;众数桶对应框内占主导的那个深度面。
+// 框内取"最近且占比足够"的深度面:固定 25cm 分桶,从近到远找第一个占比 >= 8%
+// (且 >= 8 个样本)的桶。众数/均值都会被框内的背景或地面主导,近处障碍只占
+// 少数时会被漏掉 —— STOP 关心的是"框里有没有近的东西",宁可略偏近也不漏报。
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -35,9 +36,10 @@ inline float box_depth_meters(const DepthView& dv, float fx1, float fy1, float f
   y2 = std::max(0, std::min(y2, dv.h - 1));
   if (x2 - x1 < 2 || y2 - y1 < 2) return -1.f;
 
-  // 步长让样本数落在 ~2048 以内;细长框退化为逐点采样
+  // 步长向上取整,保证样本数不超过 2048 且不截断 —— 按行截断会只采到框的上半部分
+  // (图像坐标里就是远处),把近处障碍的占比稀释掉
   const float area = (float)(x2 - x1 + 1) * (float)(y2 - y1 + 1);
-  const int step = std::max(1, (int)std::lround(std::sqrt(area / 2048.f)));
+  const int step = std::max(1, (int)std::ceil(std::sqrt(area / 2048.f)));
   uint16_t samp[2048];
   int ns = 0;
   for (int yy = y1; yy <= y2 && ns < 2048; yy += step)
@@ -54,18 +56,20 @@ inline float box_depth_meters(const DepthView& dv, float fx1, float fy1, float f
   }
   if (vmin == vmax) return vmin / 100.f;
 
-  const float to_bucket = 63.f / (float)(vmax - vmin);
-  int cnt[64] = {};
-  int64_t sum[64] = {};
+  // 固定 25cm 分桶覆盖 0.3m~20m(近于 0.3m 归首桶,远于 20m 归末桶)
+  constexpr int kMinCm = 30, kStepCm = 25, kBuckets = 79;
+  int cnt[kBuckets] = {};
+  int64_t sum[kBuckets] = {};
   for (int i = 0; i < ns; ++i) {
-    int b = (int)((float)(samp[i] - vmin) * to_bucket);
-    b = std::max(0, std::min(b, 63));
+    int b = ((int)samp[i] - kMinCm) / kStepCm;
+    b = std::max(0, std::min(b, kBuckets - 1));
     ++cnt[b];
     sum[b] += samp[i];
   }
-  int best = 0;
-  for (int b = 1; b < 64; ++b)
-    if (cnt[b] > cnt[best]) best = b;
-  if (cnt[best] == 0) return -1.f;
-  return (float)((double)sum[best] / cnt[best]) / 100.f;
+  const int need = std::max(8, (int)(ns * 0.08f));  // 占比门槛:过滤零星噪点/细杆
+  for (int b = 0; b < kBuckets; ++b) {
+    if (cnt[b] < need) continue;
+    return (float)((double)sum[b] / cnt[b]) / 100.f;
+  }
+  return -1.f;  // 没有占比足够的面
 }

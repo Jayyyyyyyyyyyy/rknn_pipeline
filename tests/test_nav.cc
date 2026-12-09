@@ -282,7 +282,7 @@ static void test_decision_stop() {
   CHECK(d3.state() == NavState::Straight);
 }
 
-// ── 7) 感知无效 2s -> 只发一次 SENSOR_WARN ──
+// ── 7) 感知无效 2s -> 只发一次 SENSOR_WARN,且状态切到告警态;恢复后回正常 ──
 static void test_decision_sensor_warn() {
   NavConfig c = base_cfg();
   NavDecision d(c);
@@ -296,8 +296,74 @@ static void test_decision_sensor_warn() {
       ++n;
       CHECK(e.state == NavState::SensorWarn && e.urgency == NavUrgency::Warn);
     }
+    CHECK(d.state() == NavState::SensorWarn);  // 横幅/指示器读 state(),必须同步
   }
   CHECK(n == 1);
+
+  // 感知恢复:回到正常状态并播报一次,不卡在告警态
+  bool recovered = false;
+  for (int i = 0; i < 10 && !recovered; ++i) {
+    NavPerception p = perc((80 + i) * 33333, 0.f);
+    if (d.update(p, &e)) {
+      recovered = true;
+      CHECK(e.state == NavState::Straight);
+    }
+  }
+  CHECK(recovered);
+  CHECK(d.state() == NavState::Straight);
+}
+
+// ── 8b) 施密特触发:进入偏移用 deadband,回直行要降到 0.6*deadband ──
+static void test_decision_veer_schmitt() {
+  NavDecision d(base_cfg());
+  NavEvent e;
+  int64_t t = 0;
+  for (int i = 0; i < 30; ++i, t += 33333) d.update(perc(t, 0.035f), &e);
+  CHECK(d.state() == NavState::VeerRight);
+
+  // 回落到 0.025:低于 deadband(0.03)但高于退出阈值(0.018) -> 保持偏移,零事件
+  int n = 0;
+  for (int i = 0; i < 60; ++i, t += 33333)
+    if (d.update(perc(t, 0.025f), &e)) ++n;
+  CHECK(n == 0);
+  CHECK(d.state() == NavState::VeerRight);
+
+  // 回到 0.010:跌破退出阈值 -> 直行并播报
+  bool got = false;
+  for (int i = 0; i < 60 && !got; ++i, t += 33333)
+    got = d.update(perc(t, 0.010f), &e);
+  CHECK(got && e.state == NavState::Straight);
+}
+
+// ── 9c) STOP 重入必播:节流窗口内被抑制的中间状态,不能让下一次 STOP 静默 ──
+static void test_decision_stop_reentry() {
+  NavConfig c = base_cfg();
+  c.event_min_interval_ms = 1800;
+  c.stop_repeat_ms = 3000;
+  NavDecision d(c);
+  NavEvent e;
+  int64_t t = 0;
+  auto with_ob = [&](int64_t tt) {
+    auto p = perc(tt, 0.f);
+    p.obstacle_count = 1;
+    p.obstacles[0] = mk_ob(1.0f, NavSide::Center, 0.f);
+    return p;
+  };
+
+  bool first = false;
+  for (int i = 0; i < 30 && !first; ++i, t += 33333) first = d.update(with_ob(t), &e);
+  CHECK(first && e.state == NavState::Stop);
+  const int64_t t_stop = t - 33333;
+
+  // 障碍消失 ~1s:退出 STOP 回直行,但直行事件被 1.8s 节流抑制(不播)
+  for (int i = 0; i < 30; ++i, t += 33333) d.update(perc(t, 0.f), &e);
+  CHECK(d.state() == NavState::Straight);
+
+  // 再次遇阻:必须立刻播 STOP,不能等 stop_repeat_ms(3s)兜底
+  bool second = false;
+  for (int i = 0; i < 30 && !second; ++i, t += 33333) second = d.update(with_ob(t), &e);
+  CHECK(second && e.state == NavState::Stop);
+  CHECK(t - t_stop < 3000000);
 }
 
 // ── 8) 抖动抑制:死区内来回摆 -> 状态不翻、零事件 ──
@@ -679,7 +745,9 @@ int main() {
   test_decision_stop();
   test_decision_sensor_warn();
   test_decision_no_flap();
+  test_decision_veer_schmitt();
   test_decision_throttle();
+  test_decision_stop_reentry();
   test_decision_straight_repeat();
   test_row_span();
   test_fuse_obstacles();

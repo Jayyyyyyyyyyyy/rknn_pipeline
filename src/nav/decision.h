@@ -20,6 +20,8 @@ class NavDecision {
   bool update(const NavPerception& p, NavEvent* ev) {
     // ── 感知无效:保留导航状态,连续超时发一次告警 ──
     if (!p.valid) {
+      // 显示层立刻反映"感知异常"(横幅/指示器读 state()),恢复后再回正常状态
+      state_ = NavState::SensorWarn;
       if (!invalid_streak_) {
         invalid_streak_ = true;
         invalid_t0_ = p.t_us;
@@ -29,6 +31,9 @@ class NavDecision {
         if (throttled(p.t_us)) return false;
         invalid_warned_ = true;
         last_emit_us_ = p.t_us;
+        last_emitted_state_ = NavState::SensorWarn;
+        last_emitted_side_ = NavSide::None;
+        last_emitted_cls_ = -1;
         *ev = NavEvent{};
         ev->state = NavState::SensorWarn;
         ev->urgency = NavUrgency::Warn;
@@ -38,6 +43,7 @@ class NavDecision {
       return false;
     }
     invalid_streak_ = false;
+    const NavState prev_state = state_;  // 上一帧实际状态(施密特/STOP 重入判定用)
 
     // ── 走廊丢失滞回 ──
     const bool raw_lost = !p.corridor_found;
@@ -109,7 +115,7 @@ class NavDecision {
         dist = blocker->dist_m;
         new_side = blocker->side;  // 供播报区分左/右/正前方
       }
-    } else if (std::fabs(ema_offset_) < cfg_.deadband) {
+    } else if (std::fabs(ema_offset_) < veer_threshold(prev_state)) {
       new_state = NavState::Straight;
     } else if (ema_offset_ < 0) {
       new_state = NavState::VeerLeft;
@@ -123,9 +129,13 @@ class NavDecision {
     state_ = new_state;
 
     // ── 事件:状态变化 / STOP 周期重播 / 全局节流 ──
+    // 进入 STOP 无条件算事件:被节流抑制的中间状态不会更新 last_emitted_state_,
+    // 若只靠 stop_repeat_ms 兜底,最危险的那次 STOP 可能静默 ~3s。
     // STOP 的类别变化只在"确实有 blocker"时算事件:滞回退出期 blocker 已消失,
     // 此时 cls 跳变(多目标交替/清空)不代表新障碍,不应重播。
+    const bool entered_stop = new_state == NavState::Stop && prev_state != NavState::Stop;
     const bool changed =
+        entered_stop ||
         new_state != last_emitted_state_ ||
         (new_state == NavState::Stop && blocker && cls != last_emitted_cls_) ||
         ((new_state == NavState::VeerLeft || new_state == NavState::VeerRight) &&
@@ -173,6 +183,14 @@ class NavDecision {
 
  private:
   static int64_t ms_to_us(int ms) { return (int64_t)ms * 1000; }
+
+  // 施密特触发:进入偏移用 deadband,已偏移时回直行要降到 0.6*deadband ——
+  // 否则在死区边界来回摆会反复刷"偏移/直行"事件和提示音
+  float veer_threshold(NavState prev) const {
+    const bool was_veer = prev == NavState::VeerLeft || prev == NavState::VeerRight;
+    return was_veer ? cfg_.deadband * kVeerExitRatio : cfg_.deadband;
+  }
+  static constexpr float kVeerExitRatio = 0.6f;
 
   bool throttled(int64_t t_us) const {
     return cfg_.event_min_interval_ms > 0 && last_emit_us_ != 0 &&
