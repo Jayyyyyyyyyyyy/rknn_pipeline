@@ -173,6 +173,11 @@ class TextCache {
   void blend_glyph(const RgbaView& im, int x0, int y0, const Glyph& g,
                    const Bgra& text) const {
     if (g.cov.empty()) return;
+    if (im.dirty) {
+      const int cx0 = std::max(0, x0), cy0 = std::max(0, y0);
+      const int cx1 = std::min(im.w, x0 + g.w), cy1 = std::min(im.h, y0 + g.h);
+      if (cx1 > cx0 && cy1 > cy0) im.dirty->push_back({cx0, cy0, cx1, cy1});
+    }
     for (int r = 0; r < g.h; ++r) {
       const int py = y0 + r;
       if (py < 0 || py >= im.h) continue;

@@ -10,9 +10,14 @@
 
 #include "../postprocess/yolo26_post.h"
 
+struct Ir { int x0, y0, x1, y1; };  // 半开矩形 [x0,x1) x [y0,y1)
+
 struct RgbaView {
   uint8_t* data;      // BGRA,每像素 4 字节
   int w, h, stride;   // stride 单位:像素
+  // 记录本次绘制碰过的矩形(脏区清除用;nullptr = 不记录)。sink 用它只清上一帧
+  // 画过的地方,省掉每帧整幅 memset。
+  std::vector<Ir>* dirty = nullptr;
 };
 
 struct Bgra { uint8_t b, g, r, a; };
@@ -38,6 +43,7 @@ inline void rgba_fill(const RgbaView& im, int x0, int y0, int x1, int y1, Bgra c
   x0 = std::max(0, x0); y0 = std::max(0, y0);
   x1 = std::min(im.w, x1); y1 = std::min(im.h, y1);
   if (x1 <= x0 || y1 <= y0) return;
+  if (im.dirty) im.dirty->push_back({x0, y0, x1, y1});
   for (int y = y0; y < y1; ++y) {
     Bgra* row = (Bgra*)(im.data + (size_t)y * im.stride * 4);
     for (int x = x0; x < x1; ++x) row[x] = c;

@@ -30,6 +30,16 @@ class BoundedQueue {
   }
   bool push(const T& v) { return push(T(v)); }
 
+  // 阻塞推:队满等待(不丢帧,用于输出链路);stop() 后返回 false
+  bool push_wait(T&& v) {
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_not_full_.wait(lk, [&] { return q_.size() < cap_ || stopped_; });
+    if (stopped_) return false;
+    q_.push_back(std::move(v));
+    cv_.notify_one();
+    return true;
+  }
+
   // 阻塞取;stop() 后返回 false
   bool pop(T& out) {
     std::unique_lock<std::mutex> lk(mu_);
@@ -37,6 +47,7 @@ class BoundedQueue {
     if (q_.empty()) return false;
     out = std::move(q_.front());
     q_.pop_front();
+    cv_not_full_.notify_one();
     return true;
   }
   // 非阻塞
@@ -60,6 +71,7 @@ class BoundedQueue {
     std::lock_guard<std::mutex> lk(mu_);
     stopped_ = true;
     cv_.notify_all();
+    cv_not_full_.notify_all();
   }
   size_t size() {
     std::lock_guard<std::mutex> lk(mu_);
@@ -77,6 +89,7 @@ class BoundedQueue {
   std::deque<T> q_;
   mutable std::mutex mu_;
   std::condition_variable cv_;
+  std::condition_variable cv_not_full_;
   bool stopped_ = false;
   uint64_t dropped_ = 0;
 };

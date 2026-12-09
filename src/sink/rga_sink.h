@@ -37,10 +37,15 @@ class RgaSink {
     w_ = f.width(); h_ = f.height();
     ws_ = f.hor_stride(); hs_ = f.ver_stride();
 
-    // 覆盖层:原图尺寸 BGRA,紧凑 stride,CPU 直接写
-    ov_.assign((size_t)w_ * h_ * 4, 0);
-    ov_handle_ = importbuffer_virtualaddr(ov_.data(), w_, h_, RK_FORMAT_BGRA_8888);
+    // 覆盖层:原图尺寸 BGRA dma-buf(CPU 写 + RGA 读)。
+    // 不用 importbuffer_virtualaddr:8MB 的虚拟地址导入在 RGA 侧读不对(实测横幅/框/指示器
+    // 全都不显示),dma-buf 路径与 out_/seg_full_ 一致、已验证可靠。
+    if (!ov_.alloc((size_t)w_ * h_ * 4, err)) return false;
+    ov_handle_ = importbuffer_fd(ov_.fd(), (int)ov_.size());
     if (ov_handle_ == 0) { if (err) *err = "importbuffer(overlay) 失败"; return false; }
+    ov_.sync(true);
+    memset(ov_.va(), 0, ov_.size());  // 初始全透明
+    ov_.sync(false);
 
     // 输出:BGRA dma-buf(blend 域) + NV12 dma-buf(编码输入)
     if (!out_.alloc((size_t)w_ * h_ * 4, err)) return false;
@@ -159,8 +164,9 @@ class RgaSink {
   }
 
   // redraw=false:结果没更新,沿用上一帧 overlay,但仍逐帧编码 ——
-  // 输出视频必须与源等长(帧数/时长),不能只在结果更新时出帧
-  void write(const Frame& f, const JoinedFrame& j, bool redraw = true) {
+  // 输出视频必须与源等长(帧数/时长),不能只在结果更新时出帧。
+  // seg_new=false:seg 结果没更新,沿用上一帧调色板(省掉每帧 2MB 的 CPU 写)。
+  void write(const Frame& f, const JoinedFrame& j, bool redraw = true, bool seg_new = true) {
     if (!rawf_ && rtsp_.url().empty()) return;
     const int64_t t0 = now_ns();
     const DecodedFrame& df = f.raw();
@@ -176,19 +182,30 @@ class RgaSink {
           has_det = true;  // depth 结果不渲染,只参与聚合测距
         }
       }
-      if (seg_res) {
+      // seg 调色板只在结果更新 / 尺寸变化 / 首次时重写
+      if (seg_res && (seg_new || !has_seg_ || seg_res->data.mask_w != seg_mask_w_ ||
+                      seg_res->data.mask_h != seg_mask_h_)) {
         ensure_small(f, *seg_res);
         const Letterbox lb = mask_letterbox(f, *seg_res);
-        RgbaView sv{ov_small_.data(), smw_, smh_, smw_};
-        rgba_mask_small(sv, seg_res->data.mask.data(), seg_res->data.mask_w,
-                        lb.pad_x, lb.pad_y, 0, 225);
+        if (ov_small_handle_) {
+          ov_small_.sync(true);  // CPU 写窗口
+          RgbaView sv{ov_small_.va(), smw_, smh_, smw_};
+          rgba_mask_small(sv, seg_res->data.mask.data(), seg_res->data.mask_w,
+                          lb.pad_x, lb.pad_y, 0, 225);
+          ov_small_.sync(false);  // flush,之后 RGA 读
+          seg_mask_w_ = seg_res->data.mask_w;
+          seg_mask_h_ = seg_res->data.mask_h;
+          ++seg_rebuilds_;
+        }
       }
-      // nav 横幅/指示器和 det 框/标签同属 ov_ 层:任一存在就整层重画
+      has_seg_ = seg_res != nullptr;
+      // nav 横幅/指示器和 det 框/标签同属 ov_ 层:任一存在就重画(只清上一帧的脏矩形)
       const bool has_nav = !nav_text_.empty() && tc_ != nullptr;
       const bool has_ind = ind_.show;
+      ov_.sync(true);  // CPU 写窗口
+      clear_dirty();
       if (has_det || has_nav || has_ind) {
-        memset(ov_.data(), 0, ov_.size());
-        RgbaView view{ov_.data(), w_, h_, w_};
+        RgbaView view{ov_.va(), w_, h_, w_, &dirty_cur_};
         if (has_det) {
           for (auto& kv : j.by_model) {
             if (kv.second.kind != ModelKind::Segmentation && kv.second.kind != ModelKind::Depth) {
@@ -204,8 +221,10 @@ class RgaSink {
         }
         if (has_ind) rgba_draw_nav_indicator(view, ind_);
       }
+      dirty_prev_.swap(dirty_cur_);
+      dirty_cur_.clear();
       has_det_ = has_det || has_nav || has_ind;
-      has_seg_ = seg_res != nullptr;
+      ov_.sync(false);  // flush CPU 写,之后 RGA 读
     }
     const int64_t t1 = now_ns();
 
@@ -278,8 +297,8 @@ class RgaSink {
     cvt_ms_ = cvt_ms_ * 0.9 + (t3 - t2) / 1e6 * 0.1;
     io_ms_ = io_ms_ * 0.9 + (t4 - t3) / 1e6 * 0.1;
     if (++frames_ % 60 == 0)
-      LOGI("[rga_sink] 60帧均值: overlay=%.1fms rga=%.1fms cvt=%.1fms enc=%.1fms\n",
-           ov_ms_, rga_ms_, cvt_ms_, io_ms_);
+      LOGI("[rga_sink] 60帧均值: overlay=%.1fms rga=%.1fms cvt=%.1fms enc=%.1fms seg重建=%llu\n",
+           ov_ms_, rga_ms_, cvt_ms_, io_ms_, (unsigned long long)seg_rebuilds_);
   }
 
   void close() {
@@ -333,6 +352,25 @@ class RgaSink {
  private:
   static constexpr int kNavBannerPx = 36;  // 导航横幅字号(1080p 可读)
   static bool OK(IM_STATUS s) { return s == IM_STATUS_NOERROR || s == IM_STATUS_SUCCESS; }
+
+  // 只清上一帧画过的脏矩形(替代每帧整幅 memset:1080p 约 8MB);
+  // 矩形过多(pose 骨架逐段填充)时退回整幅清零,避免小矩形逐个清反而更慢
+  void clear_dirty() {
+    if (dirty_prev_.empty()) return;
+    if (dirty_prev_.size() > 512) {
+      memset(ov_.va(), 0, ov_.size());
+      dirty_prev_.clear();
+      return;
+    }
+    for (const Ir& r : dirty_prev_) {
+      const int x0 = std::max(0, r.x0), y0 = std::max(0, r.y0);
+      const int x1 = std::min(w_, r.x1), y1 = std::min(h_, r.y1);
+      if (x1 <= x0 || y1 <= y0) continue;
+      for (int y = y0; y < y1; ++y)
+        memset(ov_.va() + ((size_t)y * w_ + x0) * 4, 0, (size_t)(x1 - x0) * 4);
+    }
+    dirty_prev_.clear();
+  }
 
   // 视频 NV12 -> out_ BGRA(不含 blend,合成层分开压)
   bool cvt_bgra(rga_buffer_handle_t src_handle, const DecodedFrame& df) {
@@ -388,8 +426,13 @@ class RgaSink {
     if (smw_ == nw && smh_ == nh && ov_small_handle_ != 0) return;
     if (ov_small_handle_) { releasebuffer_handle(ov_small_handle_); ov_small_handle_ = 0; }
     smw_ = nw; smh_ = nh;
-    ov_small_.assign((size_t)smw_ * smh_ * 4, 0);
-    ov_small_handle_ = importbuffer_virtualaddr(ov_small_.data(), smw_, smh_, RK_FORMAT_BGRA_8888);
+    std::string err;
+    // dma-buf(不用 importbuffer_virtualaddr:实测虚拟地址导入的缓冲 RGA 会读到陈旧内容)
+    if (!ov_small_.alloc((size_t)smw_ * smh_ * 4, &err)) {
+      LOGI("[rga_sink] seg 小画布分配失败: %s\n", err.c_str());
+      return;
+    }
+    ov_small_handle_ = importbuffer_fd(ov_small_.fd(), (int)ov_small_.size());
     if (ov_small_handle_ == 0)
       LOGI("[rga_sink] importbuffer(small) 失败 %dx%d\n", smw_, smh_);
     else
@@ -426,11 +469,13 @@ class RgaSink {
   rga_buffer_handle_t out_handle_ = 0;
   DmaBuffer nv12_out_;
   rga_buffer_handle_t nv12_handle_ = 0;
-  std::vector<uint8_t> ov_;
+  DmaBuffer ov_;  // 覆盖层(dma-buf,CPU 画 + RGA 混合)
   rga_buffer_handle_t ov_handle_ = 0;
+  std::vector<Ir> dirty_prev_, dirty_cur_;  // 上一帧/本帧 ov_ 上画过的矩形
+  int seg_mask_w_ = 0, seg_mask_h_ = 0;      // 已展开成调色板的 seg mask 尺寸
   DmaBuffer seg_full_;
   rga_buffer_handle_t seg_full_handle_ = 0;
-  std::vector<uint8_t> ov_small_;
+  DmaBuffer ov_small_;  // seg 调色板小画布(dma-buf,CPU 写 + RGA 读)
   rga_buffer_handle_t ov_small_handle_ = 0;
   int smw_ = 0, smh_ = 0;
   std::map<int, rga_buffer_handle_t> src_handles_;
@@ -439,5 +484,6 @@ class RgaSink {
   int lb_big_ = 20, lb_small_ = 14, lb_alpha_ = 180;
   std::unique_ptr<TextCache> tc_;
   uint64_t frames_ = 0, fail_ = 0;
+  uint64_t seg_rebuilds_ = 0;  // seg 调色板重写次数(每 60 帧日志里核对是否还在更新)
   double ov_ms_ = 0, rga_ms_ = 0, cvt_ms_ = 0, io_ms_ = 0;
 };

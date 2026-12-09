@@ -91,6 +91,17 @@ class Pipeline {
   bool load_model_sessions(std::string* err);
   void decode_loop();
   void track_loop();
+  void sink_loop();
+
+  // 输出链路的活:解码线程只出帧 + 决策,overlay 绘制 / RGA 合成 / MPP 编码全在 sink 线程
+  struct SinkJob {
+    Frame frame;
+    std::shared_ptr<const JoinedFrame> j;  // 渲染快照(不含 depth:不渲染,省拷贝)
+    bool redraw = true;
+    bool seg_new = true;
+    std::string nav_text;
+    NavIndicator ind;
+  };
 
   PipelineConfig cfg_;
   Monitor mon_;
@@ -103,6 +114,7 @@ class Pipeline {
   BoundedQueue<sched::NpuJob> q_npu_{16, BoundedQueue<sched::NpuJob>::DROP_OLDEST};
   BoundedQueue<sched::PostJob> q_post_{16, BoundedQueue<sched::PostJob>::DROP_OLDEST};
   BoundedQueue<Result> q_track_{32, BoundedQueue<Result>::DROP_OLDEST};
+  BoundedQueue<SinkJob> q_sink_{4, BoundedQueue<SinkJob>::DROP_NEW};  // 满则等,不丢帧
   sched::RgaExecutor rga_{mon_, nullptr};
   sched::NpuExecutor npu_{mon_, nullptr};
   sched::PostExecutor post_{mon_, nullptr};
@@ -113,6 +125,7 @@ class Pipeline {
   LkFlow flow_;  // M3 光流稳像(decode 线程独占)
   std::thread decode_th_;
   std::thread track_th_;
+  std::thread sink_th_;
   std::atomic<bool> running_{false};
   TraceRing* ring_rga_ = nullptr;
   TraceRing* ring_npu_ = nullptr;

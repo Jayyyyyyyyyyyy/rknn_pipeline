@@ -311,6 +311,9 @@ void Pipeline::start() {
   // (q_track_ 满仓、聚合器饿死 —— 间歇性复现过的竞态)
   if (cfg_.track_enable)
     track_th_ = std::thread([this] { track_loop(); });
+  // 输出链路(overlay + RGA 合成 + MPP 编码)单独一个线程,解码线程不再被编码拖住
+  if (!cfg_.out_mp4.empty() || !cfg_.rtsp_url.empty())
+    sink_th_ = std::thread([this] { sink_loop(); });
 }
 
 int Pipeline::run() {
@@ -322,8 +325,9 @@ int Pipeline::run() {
 
 // 聚合阶段深度标注:用 depth 结果的深度图给每个检测框填 dist(米)。
 // depth 推理慢(every_n 触发),按"采集时间差"判过期而不是帧号差 ——
-// 丢帧/变速时帧号差不可比;超过 2s 的旧深度不参与测距。
-static void annotate_depth(JoinedFrame& draw) {
+// 丢帧/变速时帧号差不可比。深度图与检测框来自不同帧,双向都要卡:
+// 太旧(画面已转走)或太新(深度跑在检测之前)都不可信,直接放弃测距。
+static void annotate_depth(JoinedFrame& draw, int64_t max_age_ns) {
   const Result* dep = nullptr;
   for (auto& kv : draw.by_model)
     if (kv.second.kind == ModelKind::Depth && kv.second.ok && !kv.second.data.depth.empty()) {
@@ -332,12 +336,12 @@ static void annotate_depth(JoinedFrame& draw) {
     }
   if (!dep) return;
   const DepthView dv{dep->data.depth.data(), dep->data.depth_w, dep->data.depth_h, dep->data.lb};
-  constexpr int64_t kMaxAgeNs = 2000000000LL;
   for (auto& kv : draw.by_model) {
     Result& r = kv.second;
     if (&r == dep || !r.ok) continue;
+    const int64_t age = r.t_capture_ns - dep->t_capture_ns;
     if (r.t_capture_ns > 0 && dep->t_capture_ns > 0 &&
-        r.t_capture_ns - dep->t_capture_ns > kMaxAgeNs)
+        (age > max_age_ns || age < -max_age_ns))
       continue;
     for (auto& d : r.data.dets) d.dist = box_depth_meters(dv, d.x1, d.y1, d.x2, d.y2);
   }
@@ -347,6 +351,7 @@ void Pipeline::decode_loop() {
   ThreadPool::pin_cpu(cfg_.cpu_a55[0]);
   long sent = 0;
   std::map<std::string, uint64_t> last_ver;
+  std::map<std::string, long> sent_seg_seq;  // 已交给 sink 的 seg 帧号(调色板增量重画)
   JoinedFrame draw;
   bool sink_ready = false, sink_open = false;
   // 实时节流:按视频帧率 pacing,解码不抢跑(模型跟不上才会丢帧)
@@ -356,6 +361,11 @@ void Pipeline::decode_loop() {
   const bool flow_dbg = std::getenv("RKNN_FLOW_DEBUG") != nullptr;
   int flow_dbg_n = 0;
   double flow_ms = 0.0, sync_ms = 0.0, comp_ms = 0.0;
+  // 深度测距的时间差预算:3 个 depth 周期(过旧/过新都放弃测距,不给 STOP 喂脏距离)
+  int depth_every_n = 1;
+  for (auto& s : sessions_)
+    if (s->cfg.kind == ModelKind::Depth) depth_every_n = s->cfg.every_n > 0 ? s->cfg.every_n : 1;
+  const int64_t depth_max_age_ns = (int64_t)(3.0 * depth_every_n / src_fps * 1e9);
   while (running_.load()) {
     if (cfg_.ext_stop && *cfg_.ext_stop != 0) {
       LOGI("[pipeline] 收到停止信号,收尾...\n");
@@ -393,7 +403,7 @@ void Pipeline::decode_loop() {
     // 聚合快照:出图或 nav 任一开启都需要
     bool changed = false;
     if (want_out || cfg_.nav.enable) changed = agg_.latest_if_newer(last_ver, draw);
-    if (changed) annotate_depth(draw);  // 框内深度众数 -> Det::dist(米)
+    if (changed) annotate_depth(draw, depth_max_age_ns);  // 框内最近深度面 -> Det::dist(米)
     if (cfg_.nav.enable) {
       NavEvent ev;
       if (nav_.update(draw, src_->width(), src_->height(), now_ns() / 1000,
@@ -446,14 +456,14 @@ void Pipeline::decode_loop() {
           running_ = false;
           break;
         }
-        LOGI("[sink] overlay 走 RGA 合成 + MPP 硬编\n");
+        LOGI("[sink] overlay 走 RGA 合成 + MPP 硬编(sink 独立线程)\n");
       }
       // 逐帧编码:输出视频与源等长;结果更新时才重画 overlay(没更新沿用上一帧)
+      std::string nav_text;
+      NavIndicator ind;
       if (cfg_.nav.enable) {
         const NavState st = nav_.display_state();
-        rga_sink_.set_nav_text(rga_sink_.supports_cjk() ? nav_banner_text_zh(st)
-                                                        : nav_banner_text(st));
-        NavIndicator ind;
+        nav_text = rga_sink_.supports_cjk() ? nav_banner_text_zh(st) : nav_banner_text(st);
         ind.show = st == NavState::Straight || st == NavState::VeerLeft ||
                    st == NavState::VeerRight || st == NavState::Stop;
         ind.state = st;
@@ -466,12 +476,35 @@ void Pipeline::decode_loop() {
         ind.point_y = np.point_y;
         ind.row_lo = np.row_lo;
         ind.row_hi = np.row_hi;
-        rga_sink_.set_nav_indicator(ind);
-      } else {
-        rga_sink_.set_nav_text(std::string());
-        rga_sink_.set_nav_indicator(NavIndicator{});
       }
-      rga_sink_.write(keep, draw, changed);
+      // seg 调色板只在 seg 结果换了新帧时重写
+      bool seg_new = false;
+      for (auto& kv : draw.by_model) {
+        if (kv.second.kind != ModelKind::Segmentation) continue;
+        auto it = sent_seg_seq.find(kv.first);
+        if (it == sent_seg_seq.end() || it->second != kv.second.frame_seq) {
+          seg_new = true;
+          sent_seg_seq[kv.first] = kv.second.frame_seq;
+        }
+      }
+      // 渲染快照:depth 结果不画,不必每帧拷 800KB
+      auto snap = std::make_shared<JoinedFrame>();
+      snap->frame_seq = draw.frame_seq;
+      snap->t_capture = draw.t_capture;
+      for (auto& kv : draw.by_model)
+        if (kv.second.kind != ModelKind::Depth) snap->by_model[kv.first] = kv.second;
+
+      SinkJob job;
+      job.frame = keep;  // 共享引用,解码线程这份随后 release
+      job.j = snap;
+      job.redraw = changed;
+      job.seg_new = seg_new;
+      job.nav_text = std::move(nav_text);
+      job.ind = ind;
+      if (!q_sink_.push_wait(std::move(job))) {  // 收尾阶段:不再接新帧
+        keep.release();
+        break;
+      }
       keep.release();
     }
     ++sent;
@@ -481,6 +514,9 @@ void Pipeline::decode_loop() {
       std::this_thread::sleep_until(next_slot);
     }
   }
+  // 等 sink 线程把队列里的帧编完(不丢尾帧),再收尾封装
+  q_sink_.stop();
+  if (sink_th_.joinable()) sink_th_.join();
   rga_sink_.close();
   disp_.stop_all();
   // 等 NPU / Post 把剩余 job 做完(最多 5s),否则短跑会丢尾巴
@@ -588,4 +624,17 @@ void Pipeline::stop() {
   mon_.stop();
   alert_.close();
   if (decode_th_.joinable()) decode_th_.join();
+  q_sink_.stop();
+  if (sink_th_.joinable()) sink_th_.join();
+}
+
+// 输出线程:解码线程推什么就画什么、编什么(队列满时解码线程等,不丢帧)
+void Pipeline::sink_loop() {
+  ThreadPool::pin_cpu(cfg_.cpu_a76[0]);
+  SinkJob job;
+  while (q_sink_.pop(job)) {
+    rga_sink_.set_nav_text(job.nav_text);
+    rga_sink_.set_nav_indicator(job.ind);
+    rga_sink_.write(job.frame, *job.j, job.redraw, job.seg_new);
+  }
 }
