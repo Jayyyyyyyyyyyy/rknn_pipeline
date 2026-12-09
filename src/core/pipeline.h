@@ -3,7 +3,9 @@
 //          + monitor 线程(A55)。
 // 生命周期:start() 后 decode 线程驱动;stop() 反向关。
 #include <atomic>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -92,6 +94,14 @@ class Pipeline {
   void decode_loop();
   void track_loop();
   void sink_loop();
+  void flow_loop();
+  FlowMotion latest_flow(long seq);
+
+  // 光流任务:解码线程推帧,光流线程算完自己释放引用
+  struct FlowJob {
+    Frame frame;
+    long seq = -1;
+  };
 
   // 输出链路的活:解码线程只出帧 + 决策,overlay 绘制 / RGA 合成 / MPP 编码全在 sink 线程
   struct SinkJob {
@@ -111,7 +121,7 @@ class Pipeline {
   std::vector<std::shared_ptr<ModelSession>> sessions_;
   std::vector<Subscriber*> subs_;
 
-  BoundedQueue<sched::NpuJob> q_npu_{16, BoundedQueue<sched::NpuJob>::DROP_OLDEST};
+  sched::NpuQueue q_npu_{16, sched::NpuJobKey{}};  // 优先级 + 老化;满则丢最差
   BoundedQueue<sched::PostJob> q_post_{16, BoundedQueue<sched::PostJob>::DROP_OLDEST};
   BoundedQueue<Result> q_track_{32, BoundedQueue<Result>::DROP_OLDEST};
   BoundedQueue<SinkJob> q_sink_{4, BoundedQueue<SinkJob>::DROP_NEW};  // 满则等,不丢帧
@@ -122,7 +132,13 @@ class Pipeline {
   RgaSink rga_sink_;
   AlertPlayer alert_;
   NavStage nav_;
-  LkFlow flow_;  // M3 光流稳像(decode 线程独占)
+  LkFlow flow_;  // M3 光流稳像(flow 线程独占)
+  BoundedQueue<FlowJob> q_flow_{1, BoundedQueue<FlowJob>::DROP_OLDEST};  // 满则丢最旧,不阻塞解码
+  std::thread flow_th_;
+  std::mutex flow_mu_;
+  std::condition_variable flow_cv_;
+  FlowMotion flow_result_;
+  long flow_seq_ = -1;
   std::thread decode_th_;
   std::thread track_th_;
   std::thread sink_th_;

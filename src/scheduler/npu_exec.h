@@ -20,29 +20,14 @@
 
 namespace sched {
 
-// 优先级队列:priority 小者先;age = now - enqueue_ns,等待越久优先级越高
-struct NpuPrioCtx {
-  bool operator()(const NpuJob& a, const NpuJob& b) const {
-    const int64_t age_a = now_ns() - a.trace.t_pre_end;
-    const int64_t age_b = now_ns() - b.trace.t_pre_end;
-    constexpr int64_t kAgingNs = 20 * 1000000;  // 20ms 升一级
-    const int ea = a.priority - (int)(age_a / kAgingNs);
-    const int eb = b.priority - (int)(age_b / kAgingNs);
-    if (ea != eb) return ea > eb;  // 大顶堆:priority 大(数值小 = 更高优)先出
-    return a.frame_seq > b.frame_seq;
-  }
-};
-
-// 扩展 NpuJob 的 priority(从 session 拿,存 trace.flags 里太挤)
-// 直接在 NpuJob 加字段更清楚 —— 改 rga_exec.h 的 NpuJob。
-// 这里用辅助:session->cfg.priority
+// 优先级队列的 key 定义在 rga_exec.h(NpuJobKey),队列本体是 core/queue.h 的 PrioQueue
 
 class NpuExecutor {
  public:
   NpuExecutor(Monitor& mon, TraceRing* ring) : mon_(mon), ring_(ring) {}
 
   bool start(std::vector<std::shared_ptr<ModelSession>> sessions,
-             BoundedQueue<NpuJob>& in,
+             NpuQueue& in,
              BoundedQueue<PostJob>& out,
              int nworkers,
              const int* cpu_ids) {
@@ -108,8 +93,8 @@ class NpuExecutor {
   std::atomic<bool> running_{false};
   Monitor& mon_;
   TraceRing* ring_;
-  BoundedQueue<NpuJob>* in_ = nullptr;
   BoundedQueue<PostJob>* out_ = nullptr;
+  NpuQueue* in_ = nullptr;
   std::vector<std::shared_ptr<ModelSession>> sessions_;
   std::map<uint32_t, ModelSession*> by_id_;
   std::vector<std::thread> workers_;

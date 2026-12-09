@@ -40,6 +40,15 @@ struct PostJob {
   bool infer_ok = false;
 };
 
+// NPU 队列的有效优先级:priority 小者先出,每等待 20ms 升一级(防低优任务饿死)
+struct NpuJobKey {
+  int64_t operator()(const NpuJob& j) const {
+    const int64_t age = now_ns() - j.trace.t_pre_end;
+    return (int64_t)j.priority - age / (20 * 1000000);
+  }
+};
+using NpuQueue = PrioQueue<NpuJob, NpuJobKey>;
+
 class RgaExecutor {
  public:
   RgaExecutor(Monitor& mon, TraceRing* ring) : mon_(mon), ring_(ring) {}
@@ -47,7 +56,7 @@ class RgaExecutor {
   // 每个 subscriber 一个 in-queue;out 是统一 NPU 优先级队列(由 NpuExecutor 提供)
   bool start(std::vector<Subscriber*> subs,
              const std::vector<std::shared_ptr<ModelSession>>& sessions,
-             BoundedQueue<NpuJob>& out,
+             NpuQueue& out,
              int nthreads,
              const int* cpu_ids) {
     for (auto& s : sessions) by_id_[s->cfg.id] = s.get();
@@ -124,7 +133,7 @@ class RgaExecutor {
 
  public:
   // NpuExecutor 注入
-  BoundedQueue<NpuJob>* npu_q_ = nullptr;
+  NpuQueue* npu_q_ = nullptr;
   std::atomic<bool> running_{true};
   Monitor& mon_;
   TraceRing* ring_;

@@ -314,6 +314,9 @@ void Pipeline::start() {
   // 输出链路(overlay + RGA 合成 + MPP 编码)单独一个线程,解码线程不再被编码拖住
   if (!cfg_.out_mp4.empty() || !cfg_.rtsp_url.empty())
     sink_th_ = std::thread([this] { sink_loop(); });
+  // LK 光流单独一个线程:解码线程只等结果(与 dispatch/RGA/NPU 并行)
+  if (cfg_.nav.enable && cfg_.nav.stab.enable)
+    flow_th_ = std::thread([this] { flow_loop(); });
 }
 
 int Pipeline::run() {
@@ -358,9 +361,6 @@ void Pipeline::decode_loop() {
   const double src_fps = src_ && src_->fps() > 1 ? src_->fps() : 30.0;
   const std::chrono::nanoseconds frame_dt{(long long)(1e9 / src_fps)};
   auto next_slot = std::chrono::steady_clock::now();
-  const bool flow_dbg = std::getenv("RKNN_FLOW_DEBUG") != nullptr;
-  int flow_dbg_n = 0;
-  double flow_ms = 0.0, sync_ms = 0.0, comp_ms = 0.0;
   // 深度测距的时间差预算:3 个 depth 周期(过旧/过新都放弃测距,不给 STOP 喂脏距离)
   int depth_every_n = 1;
   for (auto& s : sessions_)
@@ -374,26 +374,14 @@ void Pipeline::decode_loop() {
     DecodedFrame df;
     if (!src_->next(df)) break;
     Frame f = Frame::share(std::move(df), src_.get());
-    // M3:LK 稳像在解码线程内联跑(1/scale Y 平面),结果给 nav 做间隙外推
+    // M3:LK 稳像交给独立线程(与 dispatch / RGA / NPU 并行);这里只推任务,不等待 ——
+    // nav 用最近 2 帧内的结果做间隙外推(见下方 latest_flow)
     const bool flow_on = cfg_.nav.enable && cfg_.nav.stab.enable;
-    FlowMotion flow_m;
-    if (flow_on) {
-      const DecodedFrame& raw = f.raw();
-      if (raw.ptr) {
-        const int64_t ft0 = now_ns();
-        Mp4MppDecoder::cpu_begin(raw);
-        const int64_t ft1 = now_ns();
-        flow_m = flow_.compute(raw.ptr, raw.width, raw.height, raw.hor_stride);
-        const int64_t ft2 = now_ns();
-        Mp4MppDecoder::cpu_end(raw);
-        sync_ms = sync_ms * 0.9 + (ft1 - ft0) / 1e6 * 0.1;
-        comp_ms = comp_ms * 0.9 + (ft2 - ft1) / 1e6 * 0.1;
-        flow_ms = flow_ms * 0.9 + (now_ns() - ft0) / 1e6 * 0.1;
-        // RKNN_FLOW_DEBUG=1:每秒一行光流统计(否则零开销)
-        if (flow_dbg && flow_m.ok && ++flow_dbg_n % 30 == 0)
-          LOGI("[flow] dx=%+.1f dy=%+.1fpx inlier=%.2f pts=%d avg=%.2fms (sync=%.2f comp=%.2f)\n",
-               flow_m.dx, flow_m.dy, flow_m.inlier, flow_m.points, flow_ms, sync_ms, comp_ms);
-      }
+    if (flow_on && f.raw().ptr) {
+      FlowJob fj;
+      fj.frame = f;  // +1 引用,光流线程算完自己释放
+      fj.seq = f.seq();
+      q_flow_.push(std::move(fj));
     }
     // sink 要在 dispatch 前多拿一份引用(dispatch 会释放解码线程那份)
     Frame keep;
@@ -405,6 +393,8 @@ void Pipeline::decode_loop() {
     if (want_out || cfg_.nav.enable) changed = agg_.latest_if_newer(last_ver, draw);
     if (changed) annotate_depth(draw, depth_max_age_ns);  // 框内最近深度面 -> Det::dist(米)
     if (cfg_.nav.enable) {
+      FlowMotion flow_m;
+      if (flow_on) flow_m = latest_flow(f.seq());
       NavEvent ev;
       if (nav_.update(draw, src_->width(), src_->height(), now_ns() / 1000,
                       flow_on ? &flow_m : nullptr, &ev)) {
@@ -517,6 +507,8 @@ void Pipeline::decode_loop() {
   // 等 sink 线程把队列里的帧编完(不丢尾帧),再收尾封装
   q_sink_.stop();
   if (sink_th_.joinable()) sink_th_.join();
+  q_flow_.stop();
+  if (flow_th_.joinable()) flow_th_.join();
   rga_sink_.close();
   disp_.stop_all();
   // 等 NPU / Post 把剩余 job 做完(最多 5s),否则短跑会丢尾巴
@@ -626,6 +618,48 @@ void Pipeline::stop() {
   if (decode_th_.joinable()) decode_th_.join();
   q_sink_.stop();
   if (sink_th_.joinable()) sink_th_.join();
+  q_flow_.stop();
+  if (flow_th_.joinable()) flow_th_.join();
+}
+
+// 光流线程:金字塔 LK 在这里跑(原来内联在解码线程),与 dispatch / RGA / NPU 并行
+void Pipeline::flow_loop() {
+  ThreadPool::pin_cpu(cfg_.cpu_a55[2]);
+  const bool dbg = std::getenv("RKNN_FLOW_DEBUG") != nullptr;
+  int dbg_n = 0;
+  double ms = 0.0, sync_ms = 0.0, comp_ms = 0.0;
+  FlowJob job;
+  while (q_flow_.pop(job)) {
+    const DecodedFrame& raw = job.frame.raw();
+    if (raw.ptr) {
+      const int64_t t0 = now_ns();
+      Mp4MppDecoder::cpu_begin(raw);
+      const int64_t t1 = now_ns();
+      const FlowMotion m = flow_.compute(raw.ptr, raw.width, raw.height, raw.hor_stride);
+      const int64_t t2 = now_ns();
+      Mp4MppDecoder::cpu_end(raw);
+      sync_ms = sync_ms * 0.9 + (t1 - t0) / 1e6 * 0.1;
+      comp_ms = comp_ms * 0.9 + (t2 - t1) / 1e6 * 0.1;
+      ms = ms * 0.9 + (now_ns() - t0) / 1e6 * 0.1;
+      // RKNN_FLOW_DEBUG=1:每秒一行光流统计(否则零开销)
+      if (dbg && m.ok && ++dbg_n % 30 == 0)
+        LOGI("[flow] dx=%+.1f dy=%+.1fpx inlier=%.2f pts=%d avg=%.2fms (sync=%.2f comp=%.2f)\n",
+             m.dx, m.dy, m.inlier, m.points, ms, sync_ms, comp_ms);
+      {
+        std::lock_guard<std::mutex> lk(flow_mu_);
+        flow_result_ = m;
+        flow_seq_ = job.seq;
+      }
+      flow_cv_.notify_all();
+    }
+    job.frame.release();
+  }
+}
+
+// 取最近的光流结果;落后超过 2 帧就当没有(该帧不外推,避免用陈旧位移)
+FlowMotion Pipeline::latest_flow(long seq) {
+  std::lock_guard<std::mutex> lk(flow_mu_);
+  return (flow_seq_ >= seq - 2) ? flow_result_ : FlowMotion{};
 }
 
 // 输出线程:解码线程推什么就画什么、编什么(队列满时解码线程等,不丢帧)

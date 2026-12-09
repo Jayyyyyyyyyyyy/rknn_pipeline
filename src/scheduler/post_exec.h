@@ -12,9 +12,46 @@
 #include "../core/thread_pool.h"
 #include "../models/models.h"
 #include "../monitor/monitor.h"
+#include "../postprocess/half.h"
 #include "npu_exec.h"
 
+#if defined(__ARM_NEON) && defined(__aarch64__)
+#include <arm_neon.h>
+#define POST_HAVE_NEON 1
+#endif
+
 namespace sched {
+
+// FP16 米 -> uint16 厘米(0 = 无效)。aarch64 上一次转 8 个像素;
+// 有效条件与标量一致:有限且 > 0(NaN / inf / 负数 / 0 都置 0)
+inline void depth_row_f16_to_cm(const uint16_t* src, int w, uint16_t* dst) {
+  int x = 0;
+#ifdef POST_HAVE_NEON
+  const float32x4_t zero = vdupq_n_f32(0.f), big = vdupq_n_f32(3.0e38f);
+  const float32x4_t k100 = vdupq_n_f32(100.f), khalf = vdupq_n_f32(0.5f), kmax = vdupq_n_f32(65535.f);
+  for (; x + 8 <= w; x += 8) {
+    const float16x8_t hv = vld1q_f16(reinterpret_cast<const __fp16*>(src + x));
+    const float32x4_t f0 = vcvt_f32_f16(vget_low_f16(hv));
+    const float32x4_t f1 = vcvt_f32_f16(vget_high_f16(hv));
+    const uint32x4_t ok0 = vandq_u32(vcgtq_f32(f0, zero), vcleq_f32(f0, big));
+    const uint32x4_t ok1 = vandq_u32(vcgtq_f32(f1, zero), vcleq_f32(f1, big));
+    const float32x4_t c0 = vminq_f32(vaddq_f32(vmulq_f32(f0, k100), khalf), kmax);
+    const float32x4_t c1 = vminq_f32(vaddq_f32(vmulq_f32(f1, k100), khalf), kmax);
+    const uint16x8_t q = vcombine_u16(vmovn_u32(vcvtq_u32_f32(c0)), vmovn_u32(vcvtq_u32_f32(c1)));
+    const uint16x8_t m = vcombine_u16(vmovn_u32(ok0), vmovn_u32(ok1));
+    vst1q_u16(dst + x, vbslq_u16(m, q, vdupq_n_u16(0)));
+  }
+#endif
+  for (; x < w; ++x) {
+    float v = half_to_float(src[x]);
+    uint16_t q = 0;
+    if (std::isfinite(v) && v > 0.f) {
+      v = v * 100.f + 0.5f;
+      q = (uint16_t)(v > 65535.f ? 65535.f : v);
+    }
+    dst[x] = q;
+  }
+}
 
 class PostExecutor {
  public:
@@ -93,21 +130,27 @@ class PostExecutor {
       out.depth.resize((size_t)w * h);
       out.depth_w = w;
       out.depth_h = h;
-      for (int y = 0; y < h; ++y)
-        for (int x = 0; x < w; ++x) {
-          float v = qtensor_read(t, (size_t)y * ws + x);
-          uint16_t q = 0;
-          if (std::isfinite(v) && v > 0.f) {
-            v = v * 100.f + 0.5f;
-            q = (uint16_t)(v > 65535.f ? 65535.f : v);
+      if (t.dtype == DType::F16) {
+        const uint16_t* base = reinterpret_cast<const uint16_t*>(t.data);
+        for (int y = 0; y < h; ++y)
+          depth_row_f16_to_cm(base + (size_t)y * ws, w, out.depth.data() + (size_t)y * w);
+      } else {
+        for (int y = 0; y < h; ++y)
+          for (int x = 0; x < w; ++x) {
+            float v = qtensor_read(t, (size_t)y * ws + x);
+            uint16_t q = 0;
+            if (std::isfinite(v) && v > 0.f) {
+              v = v * 100.f + 0.5f;
+              q = (uint16_t)(v > 65535.f ? 65535.f : v);
+            }
+            out.depth[(size_t)y * w + x] = q;
           }
-          out.depth[(size_t)y * w + x] = q;
-        }
+      }
       out.lb = s.rga ? s.rga->info() : Letterbox{};
       return true;
     }
     if (s.is_seg) {
-      out.mask.assign((size_t)s.segp.width() * s.segp.height(), 0);
+      out.mask.resize((size_t)s.segp.width() * s.segp.height());  // argmax 会写满,不必先清零
       s.segp.run(outs[0], out.mask.data(), SegImpl::AUTO);
       out.mask_w = s.segp.width();
       out.mask_h = s.segp.height();

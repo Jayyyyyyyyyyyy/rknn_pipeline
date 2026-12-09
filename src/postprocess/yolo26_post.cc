@@ -7,6 +7,11 @@
 #include <cstring>
 #include <map>
 
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#define YOLO_HAVE_NEON 1
+#endif
+
 static inline int quant_thr(float v, float scale, int zp) {
   return (int)std::lround(v / scale + (float)zp);  // 可能超出 int8 范围,由调用方处理
 }
@@ -276,7 +281,19 @@ void Yolo26Post::run_flat(const std::vector<QTensor>& outs, std::vector<Det>& ca
     best8.assign((size_t)n, -128);
     for (int c = 0; c < nc_; ++c) {
       const int8_t* p = ct.data + (size_t)(cls_ch_off_ + c) * cplane;
-      for (int a = 0; a < n; ++a)
+      int a = 0;
+#ifdef YOLO_HAVE_NEON
+      // 一次 16 个锚点;严格大于 => 并列时保留较小的类别下标(与标量一致)
+      const uint8x16_t cidx = vdupq_n_u8((uint8_t)c);
+      for (; a + 16 <= n; a += 16) {
+        const int8x16_t v = vld1q_s8(p + a);
+        const int8x16_t b = vld1q_s8(best8.data() + a);
+        const uint8x16_t gt = vcgtq_s8(v, b);
+        vst1q_s8(best8.data() + a, vmaxq_s8(b, v));
+        vst1q_u8(bcls.data() + a, vbslq_u8(gt, cidx, vld1q_u8(bcls.data() + a)));
+      }
+#endif
+      for (; a < n; ++a)
         if (p[a] > best8[a]) { best8[a] = p[a]; bcls[a] = (uint8_t)c; }
     }
   } else {
