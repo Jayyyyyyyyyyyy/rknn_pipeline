@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # 生成导航提示音到 assets/alerts/(48kHz S16)。
-# - stop.wav: 特斯拉式紧急警示音(急促三连高音 x2 组,程序合成)
+# - stop.wav: 优先由 assets/alerts/stop.mp3(用户提供)转码;源缺失时回退合成
+#   特斯拉式急促三连警示音
 # - 其余四条: macOS 中文女声 TTS(say Voice=Meijia, afconvert 转 WAV, ffmpeg 去首尾静音)
-# 只在 macOS 上重生成;板上只需 rsync 现成 WAV,不做 TTS。
+# 只在 macOS 上重生成;板上只需 rsync 现成 WAV,不做 TTS。p.s. aplay 只认 PCM WAV,mp3 需转码
 import math
 import os
 import shutil
@@ -56,6 +57,17 @@ def tesla_alarm(path):
     write(path, samples)
 
 
+def stop_alert(path):
+    src = os.path.join(os.path.dirname(path), "stop.mp3")
+    if os.path.exists(src):
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", src,
+                        "-ar", str(SR), "-c:a", "pcm_s16le", path], check=True)
+        with wave.open(path, "rb") as w:
+            print(f"{os.path.basename(path)}: {w.getnframes() / w.getframerate():.2f}s (stop.mp3 转码)")
+        return
+    tesla_alarm(path)
+
+
 def tts(path, text, tmpdir):
     stem = os.path.splitext(os.path.basename(path))[0]
     aiff = os.path.join(tmpdir, stem + ".aiff")
@@ -76,7 +88,7 @@ def tts(path, text, tmpdir):
 
 def main():
     root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets", "alerts")
-    tesla_alarm(os.path.join(root, "stop.wav"))
+    stop_alert(os.path.join(root, "stop.wav"))
     if not shutil.which("say"):
         print("跳过语音四条: 当前平台无 macOS say(TTS 仅在 mac 上重生成,板上只播放)")
         return

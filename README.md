@@ -7,7 +7,7 @@ MP4 或 UVC 摄像头 → MPP 硬解(NV12 dma-buf)→ FrameDispatcher → RGA le
 
 - **v2.7.4** — 导航提示音:nav 事件驱动 3.5mm 耳机口(ES8388)播报,`AlertPlayer`
   后台线程 fork/exec `aplay`,不阻塞管线;左/右偏移、走廊丢失、感知告警播中文女声
-  (macOS `say` 音色美佳 Meijia,闭眼可辨方向),STOP 为特斯拉式急促三连警示音
+  (macOS `say` 音色美佳 Meijia,闭眼可辨方向),STOP 为定制紧急警示音(源文件 stop.mp3,ffmpeg 转 48kHz WAV)
   (优先,清空积压);直行不提示。音效由 `tools/gen_alert_tones.py` 生成
   48kHz WAV(`assets/alerts/`),文件缺失/aplay 失败只降级无声。
   配置 `audio: {enable, device, dir}`。
@@ -261,7 +261,7 @@ nav 事件同时驱动 3.5mm 耳机口播报(`audio.enable: true`,板载 ES8388 
 
 | 事件 | 播报 | 文件 |
 | --- | --- | --- |
-| STOP 停止 | 特斯拉式紧急警示音:2.7kHz 三连急响 ×2 组,队列优先 | `stop.wav` |
+| STOP 停止 | 定制紧急警示音(0.65s,源自 `stop.mp3`),队列优先 | `stop.wav` |
 | 向左前方偏移 | 女声"向左前方" | `veer_left.wav` |
 | 向右前方偏移 | 女声"向右前方" | `veer_right.wav` |
 | 无盲道(走廊丢失) | 女声"盲道丢失，请注意" | `lost.wav` |
