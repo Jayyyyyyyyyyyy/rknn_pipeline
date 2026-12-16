@@ -8,7 +8,7 @@
 // CPU 不再 pack_nv12;放大与两次混合都在 RGA。任一步 API 失败则 setup 返回 false,
 // pipeline 回退到 CPU overlay 路径。
 // 覆盖层说明:BGRA(a=0 透明),检测框按类别着色(不写字),pose 骨架+关键点,
-// 分割 mask 按调色板展开(a≈88%),由 RGA 双线性放大到原分辨率。
+// 分割 mask 按调色板展开(a≈43%,浅色半透),由 RGA 双线性放大到原分辨率。
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -191,7 +191,7 @@ class RgaSink {
           ov_small_.sync(true);  // CPU 写窗口
           RgbaView sv{ov_small_.va(), smw_, smh_, smw_};
           rgba_mask_small(sv, seg_res->data.mask.data(), seg_res->data.mask_w,
-                          lb.pad_x, lb.pad_y, 0, 225);
+                          lb.pad_x, lb.pad_y, 110);
           ov_small_.sync(false);  // flush,之后 RGA 读
           seg_mask_w_ = seg_res->data.mask_w;
           seg_mask_h_ = seg_res->data.mask_h;

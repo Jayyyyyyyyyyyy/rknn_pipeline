@@ -7,7 +7,7 @@ set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd) || exit 1
 chmod +x "$ROOT/tools/field_watch.sh" "$ROOT/tools/field_stop.sh" 2>/dev/null
 mkdir -p "$ROOT/out/field"
-LINE="@reboot $ROOT/tools/field_watch.sh >> $ROOT/out/field/watch.log 2>&1"
+LINE="@reboot mkdir -p $ROOT/out/field && $ROOT/tools/field_watch.sh >> $ROOT/out/field/watch.log 2>&1"
 cur=$(crontab -l 2>/dev/null || true)
 
 case "${1:-install}" in

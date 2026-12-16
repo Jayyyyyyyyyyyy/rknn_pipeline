@@ -117,17 +117,16 @@ inline void rgba_draw_dets(const RgbaView& im, const std::vector<Det>& dets, flo
   }
 }
 
-// 把 mask 内容区(掩码坐标 (skip_x,skip_y) 起的 im.w×im.h)按调色板 1:1
+// 把 mask 内容区(掩码坐标 (skip_x,skip_y) 起的 im.w×im.h)按语义调色板 1:1
 // 画进小画布,之后 RGA 放大到全分辨率再混合。CPU 只写 nw×nh(~1/9 像素量)。
+// 配色:0=walkable 浅绿,1=vehicle_way 浅红,2=curb 浅黄,3=crosswalk 浅蓝;
+// 其余类别不画(a=0)。
 inline void rgba_mask_small(const RgbaView& im, const uint8_t* mask, int mw,
-                            int skip_x, int skip_y, int skip_cls, uint8_t alpha) {
-  static const int pal[10][3] = {{255,0,0},{0,200,0},{0,80,255},{255,220,0},{255,0,200},
-                                 {0,220,220},{255,128,0},{150,60,220},{160,160,160},{255,255,255}};
+                            int skip_x, int skip_y, uint8_t alpha) {
+  static const int pal[4][3] = {{144,238,144},{255,150,150},{255,236,139},{173,216,230}};
   Bgra lut[256];
-  for (int c = 0; c < 256; ++c) {
-    const int* rgb = pal[c % 10];
-    lut[c] = rgb_to_bgra(rgb[0], rgb[1], rgb[2], (c == skip_cls) ? 0 : alpha);
-  }
+  for (int c = 0; c < 256; ++c)
+    lut[c] = c < 4 ? rgb_to_bgra(pal[c][0], pal[c][1], pal[c][2], alpha) : Bgra{0, 0, 0, 0};
   for (int y = 0; y < im.h; ++y) {
     const uint8_t* mrow = mask + (size_t)(y + skip_y) * mw + skip_x;
     Bgra* row = (Bgra*)(im.data + (size_t)y * im.stride * 4);

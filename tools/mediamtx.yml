@@ -12,6 +12,8 @@
 #      ./mediamtx mediamtx.yml
 #    后台:
 #      (setsid ./mediamtx mediamtx.yml > /tmp/mt.log 2>&1 < /dev/null &)
+#    开机自启(和 field_watch 同一套 @reboot 机制;板机实例直接用 ~/mediamtx/mediamtx.yml):
+#      (crontab -l; echo '@reboot cd ~/mediamtx && ./mediamtx >> ~/mediamtx/mediamtx.log 2>&1') | crontab -
 #
 # 注意:不要用 v1.11.3 这种旧 tag 拼 URL(404);
 #       新版已去掉 hlsLowLatency 字段,本文件已适配 v1.21.x。
