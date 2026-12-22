@@ -226,6 +226,36 @@ class RgaSink {
       has_det_ = has_det || has_nav || has_ind;
       ov_.sync(false);  // flush CPU 写,之后 RGA 读
     }
+
+    // 导航信息条(左上角):触发条件+数值+帧号。帧号逐帧变,每帧重画;
+    // 清除矩形独立记录(与 dirty 机制互不干扰:dirty 只管 redraw 块的内容)
+    if (tc_ && (!nav_info_.empty() || info_valid_)) {
+      ov_.sync(true);
+      if (info_valid_) {  // 清上一帧信息条
+        const int x0 = std::max(0, info_rect_.x0), y0 = std::max(0, info_rect_.y0);
+        const int x1 = std::min(w_, info_rect_.x1), y1 = std::min(h_, info_rect_.y1);
+        for (int yy = y0; yy < y1; ++yy)
+          memset(ov_.va() + ((size_t)yy * w_ + x0) * 4, 0, (size_t)(x1 - x0) * 4);
+        info_valid_ = false;
+      }
+      if (!nav_info_.empty()) {
+        RgbaView view{ov_.va(), w_, h_, w_};
+        const int lh = tc_->label_h(0);
+        int y = 8, maxw = 0;
+        for (const char* p = nav_info_.c_str(); *p;) {
+          const char* nl = strchr(p, '\n');
+          const std::string line = nl ? std::string(p, (size_t)(nl - p)) : std::string(p);
+          tc_->draw_label(view, 8, y, line.c_str(), 0);
+          maxw = std::max(maxw, tc_->label_w(line.c_str(), 0));
+          y += lh;
+          if (!nl) break;
+          p = nl + 1;
+        }
+        info_rect_ = {0, 0, std::min(w_, maxw + 16), std::min(h_, y + 4)};
+        info_valid_ = true;
+      }
+      ov_.sync(false);  // flush CPU 写,之后 RGA 读
+    }
     const int64_t t1 = now_ns();
 
     // 2) RGA:视频 NV12 -> BGRA
@@ -348,6 +378,9 @@ class RgaSink {
   bool supports_cjk() const { return tc_ && tc_->has_cjk(); }
   // 底部方向指示器(show=false = 不画)
   void set_nav_indicator(const NavIndicator& ni) { ind_ = ni; }
+  // 左上角导航信息条(触发条件+数值+帧号,'\n' 多行;空串 = 不画)。
+  // 含帧号逐帧变化,write() 里每帧重画,不走 redraw 脏矩形机制
+  void set_nav_info(std::string t) { nav_info_ = std::move(t); }
 
  private:
   static constexpr int kNavBannerPx = 36;  // 导航横幅字号(1080p 可读)
@@ -465,6 +498,9 @@ class RgaSink {
   bool has_det_ = false, has_seg_ = false;  // 上一帧 overlay 是否有对应图层
   std::string nav_text_;                    // 导航横幅(中文或 ASCII)
   NavIndicator ind_;                        // 底部方向指示器状态
+  std::string nav_info_;                    // 左上角信息条(触发条件+数值+帧号,逐帧重画)
+  Ir info_rect_{0, 0, 0, 0};                // 上一帧信息条矩形(清除用)
+  bool info_valid_ = false;
   DmaBuffer out_;
   rga_buffer_handle_t out_handle_ = 0;
   DmaBuffer nv12_out_;

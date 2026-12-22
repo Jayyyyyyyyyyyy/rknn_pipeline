@@ -31,6 +31,8 @@ void PipelineConfig::merge_yaml_defaults(const mini::Node* root) {
   int wf = root->int_("warmup", -1);
   if (wf >= 0 && warmup_frames < 0) warmup_frames = wf;
   pace = root->bool_("pace", pace);
+  const int oen = root->int_("out_every_n", 1);
+  if (oen > 0) out_every_n = oen;  // 输出隔帧:每 N 帧投 1 帧给 sink(输出 fps = 源 fps/N)
   if (auto m = root->get("monitor")) {
     monitor_period_ms = m->int_("period_ms", monitor_period_ms);
     if (!monitor_console_from_cli) monitor_console = m->bool_("console", monitor_console);
@@ -96,6 +98,20 @@ bool Pipeline::load_yaml(const std::string& path, std::string* err) {
       cfg_.nav.lost_exit_ms = h->int_("lost_exit_ms", cfg_.nav.lost_exit_ms);
       cfg_.nav.stop_enter_ms = h->int_("stop_enter_ms", cfg_.nav.stop_enter_ms);
       cfg_.nav.stop_exit_ms = h->int_("stop_exit_ms", cfg_.nav.stop_exit_ms);
+      cfg_.nav.stop_hold_ms = h->int_("stop_hold_ms", cfg_.nav.stop_hold_ms);
+      cfg_.nav.veer_prompt_enter_ms =
+          h->int_("veer_prompt_enter_ms", cfg_.nav.veer_prompt_enter_ms);
+    }
+    if (auto l = m->get("line")) {
+      cfg_.nav.line.enable = l->bool_("enable", cfg_.nav.line.enable);
+      cfg_.nav.line.anchor_cx = l->float_("anchor_cx", cfg_.nav.line.anchor_cx);
+      cfg_.nav.line.anchor_radius = l->float_("anchor_radius", cfg_.nav.line.anchor_radius);
+      cfg_.nav.line.max_angle_deg = l->float_("max_angle_deg", cfg_.nav.line.max_angle_deg);
+      cfg_.nav.line.band_half = l->float_("band_half", cfg_.nav.line.band_half);
+      cfg_.nav.line.stride_rows = l->int_("stride_rows", cfg_.nav.line.stride_rows);
+      cfg_.nav.line.min_reach_y = l->float_("min_reach_y", cfg_.nav.line.min_reach_y);
+      cfg_.nav.line.ema_alpha = l->float_("ema_alpha", cfg_.nav.line.ema_alpha);
+      cfg_.nav.line.fail_tol = l->float_("fail_tol", cfg_.nav.line.fail_tol);
     }
     if (auto a = m->get("announce")) {
       cfg_.nav.event_min_interval_ms = a->int_("min_interval_ms", cfg_.nav.event_min_interval_ms);
@@ -104,6 +120,7 @@ bool Pipeline::load_yaml(const std::string& path, std::string* err) {
       cfg_.nav.invalid_warn_ms = a->int_("invalid_warn_ms", cfg_.nav.invalid_warn_ms);
     }
     cfg_.nav.stop_dist_m = m->float_("stop_dist_m", cfg_.nav.stop_dist_m);
+    cfg_.nav.stop_block = m->float_("stop_block", cfg_.nav.stop_block);
     cfg_.nav.obstacle_side_thresh =
         m->float_("obstacle_side_thresh", cfg_.nav.obstacle_side_thresh);
     cfg_.nav.max_result_age_ms = m->int_("max_result_age_ms", cfg_.nav.max_result_age_ms);
@@ -385,7 +402,11 @@ void Pipeline::decode_loop() {
     }
     // sink 要在 dispatch 前多拿一份引用(dispatch 会释放解码线程那份)
     Frame keep;
-    const bool want_out = !cfg_.out_mp4.empty() || !cfg_.rtsp_url.empty();
+    // 输出隔帧:只在与 out_every_n 对齐的帧投 sink。sent 与 dispatcher 的 seq_counter
+    // 同步推进(都从 0 起),对齐 seg 的 every_n = 只编码分割帧;nav/跟踪仍逐帧跑
+    const bool out_frame = cfg_.out_every_n <= 1 || (sent % cfg_.out_every_n) == 0;
+    const bool want_out =
+        out_frame && (!cfg_.out_mp4.empty() || !cfg_.rtsp_url.empty());
     if (want_out) keep = f;
     disp_.dispatch(f);  // 内部会 release 解码线程那份;subs 各持一份
     // 聚合快照:出图或 nav 任一开启都需要
@@ -435,11 +456,14 @@ void Pipeline::decode_loop() {
           break;
         }
         // mp4 输出与 RTSP 推流可同时开;编码器共享,谁初始化成功算谁
+        // 输出 fps = 源 fps / out_every_n(隔帧投递,时长与源保持一致)
+        const double out_fps =
+            src_->fps() > 1 ? src_->fps() / std::max(1, cfg_.out_every_n) : 30.0;
         bool ok_any = false;
         if (!cfg_.out_mp4.empty())
-          ok_any = rga_sink_.open_mp4(cfg_.out_mp4, src_->fps()) || ok_any;
+          ok_any = rga_sink_.open_mp4(cfg_.out_mp4, out_fps) || ok_any;
         if (!cfg_.rtsp_url.empty())
-          ok_any = rga_sink_.open_rtsp(cfg_.rtsp_url, src_->fps()) || ok_any;
+          ok_any = rga_sink_.open_rtsp(cfg_.rtsp_url, out_fps) || ok_any;
         if (!ok_any) {
           LOGE("[sink] 编码器/输出初始化失败,退出\n");
           keep.release();
@@ -450,6 +474,7 @@ void Pipeline::decode_loop() {
       }
       // 逐帧编码:输出视频与源等长;结果更新时才重画 overlay(没更新沿用上一帧)
       std::string nav_text;
+      std::string nav_info;
       NavIndicator ind;
       if (cfg_.nav.enable) {
         const NavState st = nav_.display_state();
@@ -466,6 +491,61 @@ void Pipeline::decode_loop() {
         ind.point_y = np.point_y;
         ind.row_lo = np.row_lo;
         ind.row_hi = np.row_hi;
+        ind.line_ok = np.line_ok;
+        ind.anchor_x = np.anchor_x;
+        ind.anchor_y = np.anchor_y;
+        ind.anchor_radius = np.anchor_radius;
+        ind.band_half = cfg_.nav.line.band_half;
+
+        // 左上角信息条:触发条件 + 触发数值 + 帧号(标定/联调时逐帧可查)
+        char l0[160], l1[48];
+        const float ema = nav_.ema_offset();
+        if (st == NavState::Stop) {
+          // 决策侧 STOP 障碍选择(与 decision.h is_blocking 同判据):近距且
+          // 正前方或占道比 >= stop_block;显示它就是本次 STOP 的触发数值
+          const NavObstacle* b = nullptr;
+          for (int i = 0; i < np.obstacle_count; ++i) {
+            const NavObstacle& o = np.obstacles[i];
+            if (o.dist_m < 0.f || o.dist_m > cfg_.nav.stop_dist_m) continue;
+            if (o.side != NavSide::Center &&
+                !(cfg_.nav.stop_block > 0.f && o.block_ratio >= cfg_.nav.stop_block))
+              continue;
+            if (!b || o.dist_m < b->dist_m) b = &o;
+          }
+          if (b)
+            snprintf(l0, sizeof l0, "停止 dist=%.1fm blk=%.2f cx=%.2f cls=%d", b->dist_m,
+                     b->block_ratio, b->cx_norm, b->cls);
+          else
+            snprintf(l0, sizeof l0, "停止(深度宽限窗内)");  // hold 窗:障碍读数暂缺
+        } else if (st == NavState::CorridorLost) {
+          snprintf(l0, sizeof l0, "无盲道(k-of-n 失败)");
+        } else if (st == NavState::SensorWarn) {
+          snprintf(l0, sizeof l0, "感知异常(seg>%dms)", cfg_.nav.max_result_age_ms);
+        } else if (st == NavState::Straight) {
+          snprintf(l0, sizeof l0, "直行 |off|=%.3f < db %.3f", std::fabs(ema),
+                   cfg_.nav.deadband);
+        } else if (np.offset_prompt && np.line_truncated) {
+          // 强制偏移路径:廊道截断(撞 det 障碍或离开锁定区域),绕过死区
+          snprintf(l0, sizeof l0, "%s%s ang=%.1f off=%+.3f",
+                   st == NavState::VeerLeft ? "偏左(截断" : "偏右(截断",
+                   np.line_blocked ? "/撞障碍)" : ")", np.angle_deg, ema);
+        } else if (np.offset_prompt) {
+          snprintf(l0, sizeof l0, "%s ang=%.1f>%.0f off=%+.3f",
+                   st == NavState::VeerLeft ? "偏左(超角" : "偏右(超角",
+                   std::fabs(np.angle_deg), cfg_.nav.line.max_angle_deg, ema);
+        } else {
+          // 普通判定路径。注意施密特滞回:状态已处于偏移时,EMA 在 [0.6db, db)
+          // 区间仍保持偏移(退出要降到 0.6db 以下)——此时写"保持",不写 >= db
+          if (std::fabs(ema) < cfg_.nav.deadband)
+            snprintf(l0, sizeof l0, "%s off=%+.3f 保持(退出<%.3f)",
+                     st == NavState::VeerLeft ? "偏左" : "偏右", ema,
+                     cfg_.nav.deadband * 0.6f);
+          else
+            snprintf(l0, sizeof l0, "%s off=%+.3f >= db %.3f",
+                     st == NavState::VeerLeft ? "偏左" : "偏右", ema, cfg_.nav.deadband);
+        }
+        snprintf(l1, sizeof l1, "f=%ld", (long)keep.seq());
+        nav_info = std::string(l0) + "\n" + l1;
       }
       // seg 调色板只在 seg 结果换了新帧时重写
       bool seg_new = false;
@@ -490,6 +570,7 @@ void Pipeline::decode_loop() {
       job.redraw = changed;
       job.seg_new = seg_new;
       job.nav_text = std::move(nav_text);
+      job.nav_info = std::move(nav_info);
       job.ind = ind;
       if (!q_sink_.push_wait(std::move(job))) {  // 收尾阶段:不再接新帧
         keep.release();
@@ -668,6 +749,7 @@ void Pipeline::sink_loop() {
   SinkJob job;
   while (q_sink_.pop(job)) {
     rga_sink_.set_nav_text(job.nav_text);
+    rga_sink_.set_nav_info(job.nav_info);
     rga_sink_.set_nav_indicator(job.ind);
     rga_sink_.write(job.frame, *job.j, job.redraw, job.seg_new);
   }

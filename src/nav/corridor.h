@@ -1,9 +1,9 @@
 #pragma once
-// 盲道走廊扫描:在 seg 类别图上按行取走廊区间,输出近端中心线偏移/宽度。
-// 行带按原图归一化 y 取样(底部=1.0),与相机分辨率/模型分辨率无关;
+// 走廊提取:seg 类别图按行取可行走连续段,输出锚点行/数据地平线/存在性。
+// 行带按原图归一化 y 取样(底部=1.0),与相机/模型分辨率无关;
 // 扫描限制在 letterbox 内容区内 —— padding 是模型输入填充值,argmax 出的类别无意义。
 // 每行只取"脚下连通域"所在的那一段可行类像素:自底行向远行逐行吸附(优先重叠、
-// 否则缝隙 ≤ max_gap 的最近段),避免绿化带对面的零散路面把区间/误差拉偏。
+// 否则缝隙 ≤ max_gap 的最近段),避免绿化带对面的零散路面把区间拉偏。
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -56,8 +56,8 @@ inline PathMaskBounds nav_mask_bounds(const PathMaskView& v) {
 }
 
 // 行内可行类连续段选择:与上一条带区间(prev)重叠最多者优先;无重叠时取缝隙
-// 最小的段,缝隙 > max_gap 视为断开(不把绿化带对面的路面算进来)。prev 无效
-// 时取中心离 ref_x 最近的段作为种子。ref_x/prev 均为 mask 像素坐标。
+// 最小的段,缝隙 > max_gap 视为断开。prev 无效时取中心离 ref_x 最近的段作种子。
+// ref_x/prev 均为 mask 像素坐标。
 inline bool nav_pick_row_run(const uint8_t* row, int cx0, int cx1, uint8_t cls, float ref_x,
                              int prev_lo, int prev_hi, int max_gap, int* out_lo, int* out_hi) {
   bool have = false;
@@ -73,7 +73,8 @@ inline bool nav_pick_row_run(const uint8_t* row, int cx0, int cx1, uint8_t cls, 
     int score;
     if (prev_lo >= 0) {
       const int ov = std::min(hi, prev_hi) - std::max(lo, prev_lo);
-      score = ov >= 0 ? -ov : std::min(lo - prev_hi, prev_lo - hi);
+      // 无重叠时缝隙取 max:min 会算出负值,反而压过重叠段(吸附跳到对侧零散路面)
+      score = ov >= 0 ? -ov : std::max(lo - prev_hi, prev_lo - hi);
     } else {
       score = (int)std::lround(std::fabs((lo + hi) * 0.5f - ref_x));
     }
@@ -136,22 +137,26 @@ inline PathRowSpan nav_row_span(const PathMaskView& v, int path_class, float y_n
   return out;
 }
 
-struct PathScanResult {
-  bool corridor_found = false;
+// 走廊扫描结果:锚点 = 最近有效行(走廊存在性基准/连通种子),far_y = 数据地平线。
+// row_* 为全部有效采样行的中线点列(近→远),guide 的目标点候选就取自这里。
+struct CorridorResult {
+  static constexpr int kMaxSamples = 10;
+  bool found = false;
   int rows_valid = 0;
-  float offset_norm = 0.f;  // 近端中心线相对画面中心(帧宽归一化,右正)
-  float width_norm = 0.f;   // 近端走廊宽(帧宽归一化)
-  int near_row = -1;        // 参与 offset 的采样行索引(0 = 最近)
-  // 参考点原始值(未过稳像/EMA),供 overlay 可视化
-  float center_norm = 0.f;  // 近端行走廊区间中点(帧宽归一化,0~1)
-  float lo_norm = 0.f, hi_norm = 0.f;  // 该行走廊区间
-  float near_y_norm = 0.f;  // 该采样行的 y(原图归一化)
+  int anchor_idx = -1;             // 锚点采样行索引(0 = 最近)
+  float anchor_x = 0.f;            // 锚点行走廊区间中点(原图归一化 x)
+  float anchor_lo = 0.f, anchor_hi = 0.f;
+  float anchor_y = 0.f;            // 锚点行 y(原图归一化)
+  float far_y = 1.1f;              // 最远有效数据行 y(>1 = 无数据);目标行不越过它
+  int rows_n = 0;                  // 有效中线点数(≤ kMaxSamples,近→远)
+  int anchor_pos = -1;             // 锚点在 row_* 中的下标
+  float row_y[kMaxSamples] = {};   // 各有效行 y(原图归一化)
+  float row_cx[kMaxSamples] = {};  // 各行区间中点 x(原图归一化)
 };
 
-inline PathScanResult nav_scan_path(const PathMaskView& v, int path_class, float row_top,
-                                    float row_bottom, int check_rows, int check_min) {
-  constexpr int kSamples = 10;
-  PathScanResult out;
+inline CorridorResult nav_corridor_scan(const PathMaskView& v, int path_class, float row_top,
+                                        float row_bottom, int check_rows, int check_min) {
+  CorridorResult out;
   if (!v.mask || v.w <= 0 || v.h <= 0) return out;
 
   const PathMaskBounds b = nav_mask_bounds(v);
@@ -160,13 +165,15 @@ inline PathScanResult nav_scan_path(const PathMaskView& v, int path_class, float
   const uint8_t cls = (uint8_t)std::clamp(path_class, 0, 255);
   const float ref_x = (b.cx0 + b.cx1) * 0.5f;
   const int max_gap = nav_run_max_gap(b);
+  constexpr int kSamples = CorridorResult::kMaxSamples;
   int prev_lo = -1, prev_hi = -1;
   int lo[kSamples], hi[kSamples];
+  float yn[kSamples];
   bool ok[kSamples] = {};
   for (int i = 0; i < kSamples; ++i) {
     const float t = (float)i / (kSamples - 1);
-    const float yn = std::clamp(row_bottom + (row_top - row_bottom) * t, 0.f, 1.f);
-    const int my = std::clamp((int)std::lround(yn * b.src_h * b.sy + v.lb.pad_y), b.cy0, b.cy1);
+    yn[i] = std::clamp(row_bottom + (row_top - row_bottom) * t, 0.f, 1.f);
+    const int my = std::clamp((int)std::lround(yn[i] * b.src_h * b.sy + v.lb.pad_y), b.cy0, b.cy1);
     const uint8_t* row = v.mask + (size_t)my * v.w;
     int a = -1, bb = -1;
     if (!nav_pick_row_run(row, b.cx0, b.cx1, cls, ref_x, prev_lo, prev_hi, max_gap, &a, &bb))
@@ -178,10 +185,14 @@ inline PathScanResult nav_scan_path(const PathMaskView& v, int path_class, float
     prev_hi = bb;
   }
 
+  // 走廊存在判定:最近 check_rows 行 k-of-n
   const int nchk = std::clamp(check_rows, 1, kSamples);
   int valid_cnt = 0, near = -1, total_valid = 0;
   for (int i = 0; i < kSamples; ++i)
-    if (ok[i]) ++total_valid;
+    if (ok[i]) {
+      ++total_valid;
+      if (yn[i] < out.far_y) out.far_y = yn[i];
+    }
   for (int i = 0; i < nchk; ++i)
     if (ok[i]) {
       ++valid_cnt;
@@ -190,15 +201,19 @@ inline PathScanResult nav_scan_path(const PathMaskView& v, int path_class, float
   out.rows_valid = total_valid;
   if (valid_cnt < std::clamp(check_min, 1, nchk) || near < 0) return out;
 
-  const float cx_src = ((lo[near] + hi[near]) * 0.5f - v.lb.pad_x) / b.sx;  // 原图像素
-  out.center_norm = cx_src / (float)b.src_w;
-  out.offset_norm = out.center_norm - 0.5f;
-  out.width_norm = (hi[near] - lo[near] + 1) / b.sx / (float)b.src_w;
-  out.lo_norm = ((lo[near] - v.lb.pad_x) / b.sx) / b.src_w;
-  out.hi_norm = ((hi[near] - v.lb.pad_x) / b.sx) / b.src_w;
-  out.near_y_norm = std::clamp(row_bottom + (row_top - row_bottom) * ((float)near / (kSamples - 1)),
-                               0.f, 1.f);
-  out.corridor_found = true;
-  out.near_row = near;
+  auto x_norm = [&](int mx) { return ((mx - v.lb.pad_x) / b.sx) / (float)b.src_w; };
+  out.found = true;
+  out.anchor_idx = near;
+  out.anchor_y = yn[near];
+  out.anchor_lo = x_norm(lo[near]);
+  out.anchor_hi = x_norm(hi[near]);
+  out.anchor_x = (out.anchor_lo + out.anchor_hi) * 0.5f;
+  for (int i = 0; i < kSamples; ++i)
+    if (ok[i]) {
+      out.row_y[out.rows_n] = yn[i];
+      out.row_cx[out.rows_n] = x_norm((lo[i] + hi[i]) / 2);
+      if (i == near) out.anchor_pos = out.rows_n;
+      ++out.rows_n;
+    }
   return out;
 }

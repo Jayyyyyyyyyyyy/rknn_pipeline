@@ -1,33 +1,29 @@
 #pragma once
 // 障碍融合:det 框(原图坐标)+ seg 走廊类别图 -> NavObstacle(侧向/占道比/深度距离)。
-// 纯头文件(只依赖 Det/Letterbox/path_scan),x86 免链接单测,depth_agg.h 同思路。
+// 用未擦除 det 框的原始类别图:障碍占住的地面必须在走廊宽里,否则 block_ratio 虚低。
 //
-// 语义移植自 yolo_deploy/nav v4:
-//   - 侧向:bbox 中心 vs 障碍底边行(我脚下走廊)的中心,|偏移| ≤ 帧宽×side_thresh 算正前方
-//   - block_ratio:障碍底边行处 bbox 与走廊区间的交叠宽 / 走廊宽;
-//     仅记录用于日志/调试(STOP 只看正前方,侧向障碍用偏移播报绕行)
-// 与旧实现的差异:距离用 depth 模型米制(Det::dist),排序按距离而非 bbox 底边 y;
-// 旧版"bbox 内 8x8 网格道路像素占比"过滤不再需要 —— 交叠/正前方判定已覆盖。
+// 侧向:bbox 中心 vs 障碍底边行处走廊中心(以锚点行中心为种子,向上逐行吸附)。
+// block_ratio:障碍底边行处 bbox 与走廊区间的交叠宽 / 走廊宽 —— 占道比是
+// "挡路"的判据,不是障碍中心;排序按距离由近到远(未知距离排最后)。
 #include <algorithm>
 #include <vector>
 
+#include "corridor.h"
 #include "nav_types.h"
-#include "path_scan.h"
 #include "yolo26_post.h"  // Det / Letterbox
 
-// 返回写入 out 的障碍数(<= max_out),按距离由近到远(未知距离排最后)。
+// 返回写入 out 的障碍数(<= max_out),按距离由近到远。
 // 只保留与走廊有交叠或位于正前方的障碍;pose 关键点框(nk>0)跳过。
 inline int nav_fuse_obstacles(const PathMaskView& v, int path_class,
-                              const std::vector<Det>& dets, const PathScanResult& scan,
+                              const std::vector<Det>& dets, const CorridorResult& c,
                               float side_thresh, NavObstacle* out, int max_out) {
   if (!out || max_out <= 0) return 0;
-  const int src_w = v.lb.src_w > 0 ? v.lb.src_w : v.w;
-  const int src_h = v.lb.src_h > 0 ? v.lb.src_h : v.h;
-  if (src_w <= 0 || src_h <= 0) return 0;
-  // 障碍是否挡路,以"我脚下的走廊"为基准:种子用近端行走中心线,而不是障碍中心
+  const PathMaskBounds b = nav_mask_bounds(v);
+  if (!b.ok()) return 0;
+  const int src_w = b.src_w, src_h = b.src_h;
+  // 障碍是否挡路,以"我脚下的走廊"为基准:种子用锚点行走廊中心,而不是障碍中心
   // (否则停在另一片可行区上的障碍会吸附到它自己那片,block_ratio 虚高)
-  const float ref_c = scan.corridor_found ? scan.center_norm : 0.5f;
-  const float fallback_c = scan.corridor_found ? 0.5f + scan.offset_norm : 0.5f;
+  const float ref_c = c.found ? c.anchor_x : 0.5f;
 
   NavObstacle cand[16];
   int n = 0;
@@ -39,7 +35,7 @@ inline int nav_fuse_obstacles(const PathMaskView& v, int path_class,
     const float cx = (x1 + x2) * 0.5f;
 
     const PathRowSpan span = nav_row_span(v, path_class, yb, ref_c);
-    const float corr_c = span.found ? span.center_norm() : fallback_c;
+    const float corr_c = span.found ? span.center_norm() : ref_c;
     float block = 0.f;
     if (span.found) {
       const float w = span.width_norm();

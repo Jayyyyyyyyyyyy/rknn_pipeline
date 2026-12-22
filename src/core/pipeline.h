@@ -52,6 +52,9 @@ struct PipelineConfig {
   bool monitor_console = true;
   std::string monitor_jsonl;
   bool pace = false;          // true = 解码按视频帧率节流:完整跑完,基本不丢帧
+  // 输出隔帧:N>1 时每 N 帧向 sink 投 1 帧(输出/推流 fps = 源 fps/N),N=1 每帧都出。
+  // 与 seg 的 every_n 对齐 = 只编码分割帧;决策/跟踪仍逐帧跑,不受影响
+  int out_every_n = 1;
   // UVC 摄像头(video 为 /dev/video* 时生效;0 = 默认 1920x1080@30)
   int cam_w = 0, cam_h = 0, cam_fps = 0;
   volatile int* ext_stop = nullptr;  // SIGINT/SIGTERM 停止标志(Ctrl-C 优雅收尾)
@@ -110,6 +113,7 @@ class Pipeline {
     bool redraw = true;
     bool seg_new = true;
     std::string nav_text;
+    std::string nav_info;  // 左上角信息条(触发条件+数值+帧号)
     NavIndicator ind;
   };
 
@@ -121,7 +125,7 @@ class Pipeline {
   std::vector<std::shared_ptr<ModelSession>> sessions_;
   std::vector<Subscriber*> subs_;
 
-  sched::NpuQueue q_npu_{16, sched::NpuJobKey{}};  // 优先级 + 老化;满则丢最差
+  sched::NpuQueue q_npu_{8, sched::NpuJobKey{}};  // 优先级 + 老化;满则丢最差(容量小=排队上限小,结果更新鲜)
   BoundedQueue<sched::PostJob> q_post_{16, BoundedQueue<sched::PostJob>::DROP_OLDEST};
   BoundedQueue<Result> q_track_{32, BoundedQueue<Result>::DROP_OLDEST};
   BoundedQueue<SinkJob> q_sink_{4, BoundedQueue<SinkJob>::DROP_NEW};  // 满则等,不丢帧

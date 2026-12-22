@@ -38,6 +38,13 @@ inline Bgra rgb_to_bgra(int r, int g, int b, uint8_t a = 255) {
   return {(uint8_t)b, (uint8_t)g, (uint8_t)r, a};
 }
 
+// RGA 的 SRC_OVER 按预乘 alpha 合成(dst = src + dst*(1-a)),写覆盖层前必须把颜色预乘,
+// 否则半透明色会被整体加亮(半透明灰会变成近白)。
+inline Bgra premul(Bgra c) {
+  return {(uint8_t)((c.b * c.a + 127) / 255), (uint8_t)((c.g * c.a + 127) / 255),
+          (uint8_t)((c.r * c.a + 127) / 255), c.a};
+}
+
 // 填充 [x0,x1) x [y0,y1)
 inline void rgba_fill(const RgbaView& im, int x0, int y0, int x1, int y1, Bgra c) {
   x0 = std::max(0, x0); y0 = std::max(0, y0);
@@ -71,6 +78,25 @@ inline void rgba_circle(const RgbaView& im, int cx, int cy, int r, Bgra c) {
   for (int dy = -r; dy <= r; ++dy) {
     const int hw = (int)std::lround(std::sqrt((double)(r * r - dy * dy)));
     rgba_fill(im, cx - hw, cy + dy, cx + hw + 1, cy + dy + 1, c);
+  }
+}
+
+// 上半圆片(圆心贴底边,只画 dy<=0 的半边):锚点范围用
+inline void rgba_half_disc(const RgbaView& im, int cx, int cy, int r, Bgra c) {
+  for (int dy = -r; dy <= 0; ++dy) {
+    const int hw = (int)std::lround(std::sqrt((double)(r * r - dy * dy)));
+    rgba_fill(im, cx - hw, cy + dy, cx + hw + 1, cy + dy + 1, c);
+  }
+}
+
+// 上半圆弧线(厚度 t)
+inline void rgba_half_arc(const RgbaView& im, int cx, int cy, int r, int t, Bgra c) {
+  const int n = std::max(16, r * 2);
+  for (int i = 0; i <= n; ++i) {
+    const double a = 3.14159265358979 * i / n;
+    const int x = cx + (int)std::lround(r * std::cos(a));
+    const int y = cy - (int)std::lround(r * std::sin(a));
+    rgba_fill(im, x - t / 2, y - t / 2, x - t / 2 + t, y - t / 2 + t, c);
   }
 }
 

@@ -22,6 +22,29 @@ struct NavConfig {
   // 时间基滞回(ms):进入快/退出慢,与帧率、every_n 无关
   int lost_enter_ms = 500, lost_exit_ms = 300;
   int stop_enter_ms = 200, stop_exit_ms = 600;
+  int stop_hold_ms = 400;  // 一次近距读数的宽限窗:深度 ~4fps,窗口内短暂远读
+                           // 不清零 STOP 进入计时,避免 3m 级障碍因读数抖动漏报
+  int veer_prompt_enter_ms = 0;  // 强制偏移(廊道截断/角度超限)持续时间滞回:
+                                 // 逐帧瞬时判定会被走路摇晃/掩码闪变单帧触发,
+                                 // 持续 ≥ 此值才算真截断;0 = 关闭(旧行为,单测用)
+
+  // 固定锚点 + 区域锁定方案:锚点是画面底部中心的固定小半圆(圆心/半径为常量,
+  // 逐帧不动),与它有交集的可行走连通域即当前可行区域;目标点 = 该区域最深点。
+  // 廊道(锚点→目标)连线中心全程留在锁定区域内且 |偏离直行方向角| ≤ max_angle_deg → 保持执行;
+  // 角度超限或廊道被截断 → 提示偏移(截断的廊道照实画,提示与画面是同一条)。
+  // enable=false 退回近端行中心扫描。
+  struct LineCfg {
+    bool enable = false;
+    float anchor_cx = 0.5f;      // 锚点半圆圆心 x(原图归一化,固定)
+    float anchor_radius = 0.05f; // 锚点半圆半径(帧宽归一化,固定)
+    float max_angle_deg = 45.f;  // 目标连线方向角上限,超过提示偏移
+    float band_half = 0.03f;     // 目标行处带宽半宽(帧宽归一化,仅用于 overlay 画带)
+    int stride_rows = 2;         // 连线校验的 mask 行采样步长
+    float min_reach_y = 0.10f;   // 目标点最小前视深度(锚点 y 差,原图归一化)
+    float ema_alpha = 0.5f;      // 目标点视觉 EMA(帧间平滑连线,0=关闭)
+    float fail_tol = 0.15f;      // 廊道连通判定的失败行占比容忍(0~1):小占比截断
+                                 // 当噪声忽略,不算"前方走不通";0=旧行为(零容忍)
+  } line;
 
   // 播报节奏(ms)
   int event_min_interval_ms = 1800;  // 全局最小事件间隔(CRITICAL 豁免;0=关闭)
@@ -29,9 +52,11 @@ struct NavConfig {
   int straight_repeat_ms = 4000;     // 直行周期重播(0=关闭;首个有效直行帧立即播报)
   int invalid_warn_ms = 2000;        // 感知连续无效超时 -> 一次告警
 
-  // STOP 判据(M2 障碍融合填充 obstacles):仅正前方近距障碍停止;
-  // 侧向障碍只参与偏移播报(绕行),block_ratio 仅记录在日志里
+  // STOP 判据(障碍融合填充 obstacles):正前方近距障碍,或占道比过半的宽障碍停止;
+  // 其余侧向障碍只参与偏移播报(绕行)
   float stop_dist_m = 4.0f;          // 障碍距离 <= 此值才算近距(起步 4m,联调校准)
+  float stop_block = 0.5f;           // 占道比 >= 此值也算挡路:窄人行道上偏向一侧的
+                                     // 车辆/行人实占走廊大半,只按中心线判会漏 STOP
   float obstacle_side_thresh = 0.08f;  // |障碍中心-走廊中心| ≤ 帧宽*此值 → 正前方
 
   // seg 结果最大新鲜度(ms),超过视为感知无效
@@ -66,14 +91,23 @@ struct NavPerception {
   int64_t t_us = 0;  // CLOCK_MONOTONIC 微秒(决策滞回时间基)
   int64_t frame_seq = -1;
   bool corridor_found = false;
-  float offset_norm = 0.f;  // 近端中心线相对画面中心(帧宽归一化,右正)
-  float width_norm = 0.f;   // 近端走廊宽(帧宽归一化)
-  // 近端参考点原始值(未过稳像/EMA),overlay 可视化用
+  float offset_norm = 0.f;  // 转向横向量(帧宽归一化,右正):连线模式=目标x-锚点x
+  float width_norm = 0.f;   // 锚点行走廊宽(帧宽归一化)
+  // 连线模式诊断(overlay/日志)
+  bool line_ok = false;       // 有目标廊道可画(截断也照实画)
+  bool line_blocked = false;  // 截断由 det 障碍造成
+  bool offset_prompt = false; // 角度超限或廊道被截断 → 决策层强制播报偏移
+  bool line_truncated = false;  // 廊道被截断(离开锁定区域或撞障碍)
+  float angle_deg = 0.f;      // 采用目标的方向角(右正)
+  float prompt_offset = 0.f;  // 提示偏移方向量(最深目标 x - 锚点 x)
+  // 引导参考点(未过稳像;连线模式视觉目标点过 EMA),overlay 可视化用
   bool point_valid = false;
-  float point_x = 0.f, point_y = 0.f;   // 区间中点(原图归一化)
-  float row_lo = 0.f, row_hi = 0.f;     // 该行走廊区间(原图归一化 x)
+  float point_x = 0.f, point_y = 0.f;   // 目标/参考点(原图归一化)
+  float row_lo = 0.f, row_hi = 0.f;     // 该行走廊/带宽区间(原图归一化 x)
+  float anchor_x = 0.5f, anchor_y = 1.f;  // 固定锚点半圆圆心(原图归一化)
+  float anchor_radius = 0.f;            // 锚点半圆半径(帧宽归一化)
   int obstacle_count = 0;
-  NavObstacle obstacles[4];  // obstacle_fuse.h 填充,按距离近->远
+  NavObstacle obstacles[4];  // obstacle.h 填充,按距离近->远
 };
 
 struct NavEvent {
