@@ -5,6 +5,25 @@ MP4 或 UVC 摄像头 → MPP 硬解(NV12 dma-buf)→ FrameDispatcher → RGA le
 
 ## 版本
 
+- **v2.8.1** — off 分布标定:安装偏置扣除 + 数据推导阈值。正常行走 found 帧 off
+  实测(cut3502 两次回放合并 n=4016):中位数 **+0.091**(两次极差 0.0001,右镜腿
+  安装/佩戴的系统性偏置),σ_robust(MAD)=0.0277,**非正态**(skew −2.6 / kurt +12.5,
+  KS 拒绝)→ 阈值改用稳健统计推导。标定采用**锚点右移**:`nav.line.anchor_cx`
+  0.5→**0.591**(+median 0.091),off/EMA 角度/区域锁定/连线校验/绘制共用同一
+  中心(单参数,最简);安全性:近端走廊宽实测 ~0.31~0.35 >> 右移量,半圆(半径
+  0.025)仍稳落可行区,偏置随目标深度分桶验证(y≈0.9:+0.06 / y≈0.7~0.8:+0.10 /
+  y≈0.5:+0.035,安装朝向+走位混合,常量右移对主导行走段成立);
+  deadband 0.10→**0.062**(=2σ_robust,σ 按锚点标定后分布重标:n=2832,0.0309)、
+  strong 0.14→**0.124**(=4σ)、施密特退出系数从硬编码 0.6 改为可配
+  `offset.exit_ratio: 0.5`(退出阈值≈1σ,避开噪声带),`angle_min_offset` 跟随
+  db。此前 deadband 恰好压在行走带中位数上沿 → 正常行走频繁 veer_right
+  (2 分钟 10~13 次)且 veer_left 几乎为零;标定后 off 中位数 +0.010(≈0.3σ,
+  不追,避免过拟合单段视频)、正负帧 1836/991 恢复对称。**额外收益**:锚点半圆
+  落到脚下真实路面位置后,区域锁定率提升 ~40%(found 帧 2023→2832),原先
+  跟丢的困难帧被纳入跟踪,corridor_lost 事件 8→5。
+  新增 `tools/nav_off_stats.py`([nvd]/[nvl] 配对解析 → 稳健统计 + KS 正态性 +
+  建议参数,多日志跨录像对比)。单测新增锚点右移标定与 exit_ratio 可配用例。
+  注:field_20261217 录像无盲道场景(区域锁定 2/352 帧),跨场次偏置复核待新素材。
 - **v2.8.0** — nav 收敛重构 + 头动误报修复(不留新旧开关,旧路径直接删除):
   ① **平滑收敛单点**——删掉三层叠加的目标点 EMA(原仅显示用)/OffsetStab 光流外推/
   decision 标量 EMA,改为目标点向量 EMA 统一派生判定量(`target_ema.h`:角度/偏移/
@@ -307,7 +326,7 @@ nav:
   rows: {top: 0.50, bottom: 1.00}     # 采样行带(眼镜相机前视,近场从画面中部起)
   corridor_check: {rows: 3, min: 2}   # k-of-n 走廊存在判定
   line:                   # 固定锚点+区域锁定:锚点=底部中心固定小半圆,锁定与它相交的可行连通域
-    anchor_cx: 0.50       # 锚点半圆圆心 x(原图归一化,固定不动)
+    anchor_cx: 0.591      # 锚点半圆圆心 x(右移 0.091 = 安装偏置标定;0.5=不标定)
     anchor_radius: 0.05   # 锚点半圆半径(帧宽归一化,固定不动)
     max_angle_deg: 45     # EMA 目标方向角上限,超过提示偏移
     band_half: 0.03       # 带状单侧半宽(帧宽归一化;窄行收敛为段宽 30%)
@@ -316,7 +335,8 @@ nav:
     ema_alpha: 0.5        # 目标点 EMA = 全链路唯一平滑源(角度/偏移/提示都由它派生)
     fail_tol: 0.15        # 连通失败行占比容忍(<= 此值当掩码噪声忽略,0=每行必检)
     angle_min_offset: 0.10 # 角度路径横向下限:低于死区的"角度证据"是头动误报主源,不信任
-  offset: {deadband: 0.03, strong: 0.05}  # 直行死区 3% 帧宽,>5% 强偏(决策无二次 EMA)
+  offset: {deadband: 0.03, strong: 0.05, exit_ratio: 0.5}  # 直行死区/强偏(帧宽归一化,
+                     # 决策无二次 EMA);退出阈值=exit_ratio×deadband(施密特防边界摆动)
   hysteresis: {lost_enter_ms: 500, lost_exit_ms: 300, stop_enter_ms: 200, stop_exit_ms: 600,
                stop_hold_ms: 400,   # stop_hold_ms:深度抖动宽限窗
                veer_prompt_blocked_ms: 300, veer_prompt_angle_ms: 600}  # 强制偏移双档计时
@@ -331,6 +351,11 @@ nav:
 逐帧输出 `[nvd]`(区域/seg 年龄)/`[nvl]`(连线:raw_ang/ema_ang/off/reason/
 prompt_ms)/`[nvo]`(障碍)/`[nvs]`(播报事件+reason);`RKNN_FLOW_DEBUG=1`
 开启光流诊断线程(逐帧 `[flw]` + 每秒 `[flow]` 耗时统计)。
+
+阈值标定流程(换佩戴方式/安装位后需重标):`RKNN_NAV_DEBUG=1` 回放一段日常行走
+录像收 stderr → `tools/nav_off_stats.py 日志... --merged` → 输出 median/σ_robust/
+KS 正态性与建议值(anchor_cx += median;db = 2σ;strong = 4σ;exit_ratio 0.5)→
+回填 yaml。多份日志对比可检查偏置跨场次稳定性。
 
 单测:`test_nav`(走廊扫描中心/letterbox/k-of-n/连通域吸附/中线点列、det 框擦除、锚点区域锁定、
 连线校验与区域最深点引导(角度/截断几何量)、障碍融合侧向+占道比、转向分级、丢失/停止滞回、stop_block 占道比 STOP、

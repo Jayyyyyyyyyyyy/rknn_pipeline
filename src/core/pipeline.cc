@@ -91,6 +91,7 @@ bool Pipeline::load_yaml(const std::string& path, std::string* err) {
     if (auto o = m->get("offset")) {
       cfg_.nav.deadband = o->float_("deadband", cfg_.nav.deadband);
       cfg_.nav.strong = o->float_("strong", cfg_.nav.strong);
+      cfg_.nav.veer_exit_ratio = o->float_("exit_ratio", cfg_.nav.veer_exit_ratio);
     }
     if (auto h = m->get("hysteresis")) {
       cfg_.nav.lost_enter_ms = h->int_("lost_enter_ms", cfg_.nav.lost_enter_ms);
@@ -525,12 +526,12 @@ void Pipeline::decode_loop() {
                    st == NavState::VeerLeft ? "偏左(超角" : "偏右(超角",
                    std::fabs(np.angle_deg), cfg_.nav.line.max_angle_deg, off);
         } else {
-          // 普通判定路径。注意施密特滞回:状态已处于偏移时,offset 在 [0.6db, db)
-          // 区间仍保持偏移(退出要降到 0.6db 以下)——此时写"保持",不写 >= db
+          // 普通判定路径。注意施密特滞回:状态已处于偏移时,offset 在
+          // [exit_ratio*db, db) 区间仍保持偏移——此时写"保持",不写 >= db
           if (std::fabs(off) < cfg_.nav.deadband)
             snprintf(l0, sizeof l0, "%s off=%+.3f 保持(退出<%.3f)",
                      st == NavState::VeerLeft ? "偏左" : "偏右", off,
-                     cfg_.nav.deadband * 0.6f);
+                     cfg_.nav.deadband * cfg_.nav.veer_exit_ratio);
           else
             snprintf(l0, sizeof l0, "%s off=%+.3f >= db %.3f",
                      st == NavState::VeerLeft ? "偏左" : "偏右", off, cfg_.nav.deadband);

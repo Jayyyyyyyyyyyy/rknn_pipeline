@@ -97,7 +97,9 @@ class NavStage {
       }
 
       // 目标点向量 EMA:唯一平滑源(丢失/闪变期保持不重置,替代旧跳变抑制);
-      // 判定量统一从 EMA 目标派生(显示画的和决策判的是同一条线)
+      // 判定量统一从 EMA 目标派生(显示画的和决策判的是同一条线)。
+      // 测量与几何共用同一锚点:安装偏置标定直接右移 anchor_cx(yaml,实测 +0.091),
+      // off/角度/区域锁定/连线/绘制全在一个中心上
       if (g.line_ok) smoother_.update(g, cfg_.line.ema_alpha);
       const float off = smoother_.offset(as.cx);
       const float ang = smoother_.angle_deg(as.cx, as.cy, frame_w > 0 ? frame_w : 1,

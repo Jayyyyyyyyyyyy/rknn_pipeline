@@ -80,7 +80,10 @@ nav:                  # 盲道导航决策层(M1:走廊扫描 + 转向/丢失/�
   rows: {top: 0.50, bottom: 1.00}      # 采样行带(原图归一化 y,底部=1.0)
   corridor_check: {rows: 3, min: 2}    # 最近 3 行至少 2 行命中才算走廊存在
   line:               # 固定锚点+区域锁定:锚点=底部中心固定小半圆,锁定与它相交的可行连通域
-    anchor_cx: 0.50
+    anchor_cx: 0.591  # 锚点右移标定(右镜腿安装偏置):正常行走 off 中位数实测 +0.091
+                      # (两次回放极差 0.0001),右移后 off 才是真偏离;测量/区域锁定/
+                      # 连线/绘制共用同一中心(近端走廊宽 ~0.31 >> 右移量,半圆仍稳落
+                      # 可行区)。标定:RKNN_NAV_DEBUG=1 回放 -> tools/nav_off_stats.py
     anchor_radius: 0.025  # 减半(原 0.05):锚点半圆更小
     max_angle_deg: 45
     min_reach_y: 0.10
@@ -89,12 +92,13 @@ nav:                  # 盲道导航决策层(M1:走廊扫描 + 转向/丢失/�
     fail_tol: 0.15      # 连通判定的失败行占比容忍:连线小段(<15%)落在线外当噪声忽略,
                         # 不算"前方走不通";真挡路会连续断大片仍触发偏移
     ema_alpha: 0.25     # 目标点 EMA = 全链路唯一平滑源:角度/偏移/提示/显示都由它派生
-    angle_min_offset: 0.10  # 角度路径横向下限(与死区同量级):角度超限 ⇔ |off| >
-                        # reach·H/W,16:9 最浅前视时 45° 仅需 |off|>5.6% 幅宽——
-                        # 低于死区的"角度证据"是头动误报主源,不信任;截断/障碍不受此限
-  offset: {deadband: 0.10, strong: 0.14}  # 试 10% 帧宽(1080p 下 192px):盲道半宽
-                     # ~18.5%,off 到 10% 人已偏过半程才提示(很迟钝,外拍体感验证);
-                     # >14% 才算强偏(颜色分级用,音效相同)
+    angle_min_offset: 0.062  # 角度路径横向下限(=deadband,2σ_robust):低于死区的
+                        # "角度证据"是头动误报主源,不信任;截断/障碍路径不受此限
+  offset: {deadband: 0.062, strong: 0.124, exit_ratio: 0.5}
+                     # 数据推导(tools/nav_off_stats.py,锚点标定后 found 帧 n=2832):
+                     # σ_robust(MAD)=0.0309,分布非正态(重尾,KS 拒绝)→ 稳健统计;
+                     # db=2σ(5% 正常帧越线,EMA+持续计时再滤);strong=4σ(强偏分级);
+                     # 退出阈值=0.5·db≈1σ(噪声不提前退出,真实回正立即回直行)
   hysteresis: {lost_enter_ms: 500, lost_exit_ms: 300, stop_enter_ms: 200, stop_exit_ms: 600, stop_hold_ms: 400,
                veer_prompt_blocked_ms: 300,   # 撞 det 障碍截断:安全相关,快档
                veer_prompt_angle_ms: 600}     # 角度超限/廊道出域/区域过浅:头动误报

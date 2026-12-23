@@ -21,6 +21,9 @@ struct NavConfig {
   // |offset| < deadband 直行;deadband~strong 轻偏;> strong 强偏
   float deadband = 0.03f;
   float strong = 0.05f;
+  float veer_exit_ratio = 0.5f;  // 施密特退出系数:已处于偏移态时,回直行需
+                                 // |off| < ratio×deadband。数据推导 ≈1σ_robust:
+                                 // 噪声不提前退出,真实回正立即回直行
 
   // 时间基滞回(ms):进入快/退出慢,与帧率、every_n 无关
   int lost_enter_ms = 500, lost_exit_ms = 300;
@@ -37,7 +40,10 @@ struct NavConfig {
   // 逐帧不动),与它有交集的可行走连通域即当前可行区域;目标点 = 该区域最深点,
   // 过 EMA 后统一派生角度/偏移/提示(见文件头架构注释)。
   struct LineCfg {
-    float anchor_cx = 0.5f;      // 锚点半圆圆心 x(原图归一化,固定)
+    float anchor_cx = 0.5f;      // 锚点半圆圆心 x(原图归一化):区域锁定/连线/off/角度/
+                                 // 绘制共用同一中心。安装/佩戴偏置直接右移此值标定
+                                 // (右镜腿摄像头实测正常行走 off 中位数 +0.091 →
+                                 // 0.591;标定:tools/nav_off_stats.py)
     float anchor_radius = 0.05f; // 锚点半圆半径(帧宽归一化,固定)
     float max_angle_deg = 45.f;  // EMA 目标方向角上限,超过提示偏移
     float band_half = 0.03f;     // 目标行处带宽半宽(帧宽归一化,仅用于 overlay 画带)

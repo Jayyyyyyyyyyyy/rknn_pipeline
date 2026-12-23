@@ -210,13 +210,12 @@ class NavDecision {
  private:
   static int64_t ms_to_us(int ms) { return (int64_t)ms * 1000; }
 
-  // 施密特触发:进入偏移用 deadband,已偏移时回直行要降到 0.6*deadband ——
+  // 施密特触发:进入偏移用 deadband,已偏移时回直行要降到 exit_ratio*deadband ——
   // 否则在死区边界来回摆会反复刷"偏移/直行"事件和提示音
   float veer_threshold(NavState prev) const {
     const bool was_veer = prev == NavState::VeerLeft || prev == NavState::VeerRight;
-    return was_veer ? cfg_.deadband * kVeerExitRatio : cfg_.deadband;
+    return was_veer ? cfg_.deadband * cfg_.veer_exit_ratio : cfg_.deadband;
   }
-  static constexpr float kVeerExitRatio = 0.6f;
   static constexpr float kPromptDirMin = 0.005f;  // 提示偏移方向的最小可判别偏移
 
   bool throttled(int64_t t_us) const {

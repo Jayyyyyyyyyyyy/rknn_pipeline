@@ -451,6 +451,50 @@ static void test_decision_offset_prompt() {
   }
 }
 
+// ── 20c) 锚点右移标定:anchor_cx≠0.5 时 off 与角度顶点整体平移(安装偏置;
+//         右镜腿摄像头实测正常行走 off 中位数 +0.091,右移后才是真偏离) ──
+static void test_anchor_bias_trim() {
+  NavTargetSmoother s;
+  GuideResult g;
+  g.line_ok = true;
+  g.target_x_norm = 0.591f;
+  g.target_y_norm = 0.6f;
+  s.update(g, 0.f);  // alpha=0:逐帧取原始值,聚焦平移语义
+  CHECK(near(s.offset(0.5f), 0.091f));            // 未标定锚点:正常行走 off=+0.091
+  CHECK(near(s.offset(0.591f), 0.f, 1e-4f));      // 锚点右移 0.591 后 ≈0 → 死区内不误报
+  CHECK(near(s.angle_deg(0.591f, 1.0f, 1920, 1080), 0.f, 1e-3f));  // 角度顶点随锚点平移
+  CHECK(s.angle_deg(0.5f, 1.0f, 1920, 1080) > 5.f);                // 未标定存在虚角
+  // 分类随锚点联动:标定后 Angle 不再触发,真实侧偏(目标 0.85)照常
+  CHECK(nav_prompt_classify(g, s.angle_deg(0.591f, 1.0f, 1920, 1080), s.offset(0.591f), 45.f,
+                            0.056f) == PromptReason::None);
+  GuideResult side = g;
+  side.target_x_norm = 0.85f;  // 深 0.4 处需 dx>0.225 才过 45°:0.85-0.591=0.259 ✓
+  s.reset();
+  s.update(side, 0.f);
+  CHECK(s.angle_deg(0.591f, 1.0f, 1920, 1080) > 45.f);
+  CHECK(nav_prompt_classify(side, s.angle_deg(0.591f, 1.0f, 1920, 1080), s.offset(0.591f), 45.f,
+                            0.056f) == PromptReason::Angle);
+}
+
+// ── 20d) exit_ratio 可配:施密特退出阈值 = ratio×deadband ──
+static void test_decision_exit_ratio() {
+  NavConfig c = base_cfg();
+  c.deadband = 0.056f;
+  c.veer_exit_ratio = 0.5f;  // 退出阈值 0.028 ≈ 1σ_robust
+  NavDecision d(c);
+  NavEvent e;
+  int64_t t = 0;
+  for (int i = 0; i < 10; ++i, t += 33333) d.update(perc(t, 0.07f), &e);
+  CHECK(d.state() == NavState::VeerRight);
+  // 0.030 >= 0.028:噪声级回落不提前退出
+  for (int i = 0; i < 10; ++i, t += 33333) CHECK(!d.update(perc(t, 0.030f), &e));
+  CHECK(d.state() == NavState::VeerRight);
+  // 0.020 < 0.028:真实回正 → 回直行
+  bool got = false;
+  for (int i = 0; i < 5 && !got; ++i, t += 33333) got = d.update(perc(t, 0.020f), &e);
+  CHECK(got && e.state == NavState::Straight);
+}
+
 // ── 双档强制偏移计时:Blocked 300ms 快档 / Angle 600ms 慢档;退出即时 ──
 static void test_decision_prompt_tiers() {
   NavConfig c = base_cfg();
@@ -1214,6 +1258,8 @@ int main() {
   test_flow_lk();
   test_angle_floor();
   test_smoother_spike();
+  test_anchor_bias_trim();
+  test_decision_exit_ratio();
   test_nav_indicator();
   std::puts("test_nav OK");
   return 0;
