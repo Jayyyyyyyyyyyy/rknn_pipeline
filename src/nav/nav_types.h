@@ -1,6 +1,9 @@
 #pragma once
 // 盲道导航决策层核心类型。
-// M1:走廊感知(seg 类别图行扫描)+ 转向决策;障碍/深度字段已预留(M2 融合填充)。
+// 架构(单一平滑源):seg 类别图 → 锚点区域锁定 → 区域内走廊扫描 → 连线引导目标
+// → 目标点向量 EMA(唯一平滑点)→ 角度/偏移/强制偏移原因统一由 EMA 目标派生
+// → NavDecision 状态机(施密特死区 + 双档计时 + STOP 独立仲裁,无二次平滑)。
+// 判定与显示是同一条线:decision、overlay、info 条消费同一份 EMA 派生量。
 #include <cstdint>
 #include <string>
 
@@ -14,36 +17,39 @@ struct NavConfig {
   // 走廊存在判定:最近 check_rows 个采样行中至少 check_min 行命中
   int check_rows = 3, check_min = 2;
 
-  // 转向阈值(帧宽归一化):|offset| < deadband 直行;deadband~strong 轻偏;>strong 强偏
-  float deadband = 0.03f;  // 直行区放宽:原 0.02 的 1.5 倍
+  // 转向阈值(帧宽归一化,作用于 EMA 目标派生的 offset):
+  // |offset| < deadband 直行;deadband~strong 轻偏;> strong 强偏
+  float deadband = 0.03f;
   float strong = 0.05f;
-  float ema_alpha = 0.35f;
 
   // 时间基滞回(ms):进入快/退出慢,与帧率、every_n 无关
   int lost_enter_ms = 500, lost_exit_ms = 300;
   int stop_enter_ms = 200, stop_exit_ms = 600;
   int stop_hold_ms = 400;  // 一次近距读数的宽限窗:深度 ~4fps,窗口内短暂远读
                            // 不清零 STOP 进入计时,避免 3m 级障碍因读数抖动漏报
-  int veer_prompt_enter_ms = 0;  // 强制偏移(廊道截断/角度超限)持续时间滞回:
-                                 // 逐帧瞬时判定会被走路摇晃/掩码闪变单帧触发,
-                                 // 持续 ≥ 此值才算真截断;0 = 关闭(旧行为,单测用)
+  // 强制偏移双档计时:prompt_reason 类信号是逐帧瞬时值,走路摇晃/掩码闪变会单帧
+  // 触发。Blocked(det 障碍截断廊道)安全相关走快档;角度超限/廊道出域/区域过浅
+  // 是头动误报的主要来源,走慢档要求更长持续证据;退出都即时(安全优先)
+  int veer_prompt_blocked_ms = 300;
+  int veer_prompt_angle_ms = 600;
 
-  // 固定锚点 + 区域锁定方案:锚点是画面底部中心的固定小半圆(圆心/半径为常量,
-  // 逐帧不动),与它有交集的可行走连通域即当前可行区域;目标点 = 该区域最深点。
-  // 廊道(锚点→目标)连线中心全程留在锁定区域内且 |偏离直行方向角| ≤ max_angle_deg → 保持执行;
-  // 角度超限或廊道被截断 → 提示偏移(截断的廊道照实画,提示与画面是同一条)。
-  // enable=false 退回近端行中心扫描。
+  // 固定锚点 + 区域锁定:锚点是画面底部中心的固定小半圆(圆心/半径为常量,
+  // 逐帧不动),与它有交集的可行走连通域即当前可行区域;目标点 = 该区域最深点,
+  // 过 EMA 后统一派生角度/偏移/提示(见文件头架构注释)。
   struct LineCfg {
-    bool enable = false;
     float anchor_cx = 0.5f;      // 锚点半圆圆心 x(原图归一化,固定)
     float anchor_radius = 0.05f; // 锚点半圆半径(帧宽归一化,固定)
-    float max_angle_deg = 45.f;  // 目标连线方向角上限,超过提示偏移
+    float max_angle_deg = 45.f;  // EMA 目标方向角上限,超过提示偏移
     float band_half = 0.03f;     // 目标行处带宽半宽(帧宽归一化,仅用于 overlay 画带)
     int stride_rows = 2;         // 连线校验的 mask 行采样步长
-    float min_reach_y = 0.10f;   // 目标点最小前视深度(锚点 y 差,原图归一化)
-    float ema_alpha = 0.5f;      // 目标点视觉 EMA(帧间平滑连线,0=关闭)
+    float min_reach_y = 0.10f;   // 目标点最小前视深度(锚点 y 差,原图归一化;更近不选)
+    float ema_alpha = 0.5f;      // 目标点 EMA(唯一平滑源;0=不平滑,逐帧取原始值)
     float fail_tol = 0.15f;      // 廊道连通判定的失败行占比容忍(0~1):小占比截断
-                                 // 当噪声忽略,不算"前方走不通";0=旧行为(零容忍)
+                                 // 当噪声忽略,不算"前方走不通";0=每行必检
+    float angle_min_offset = 0.10f;  // 角度路径的横向下限(帧宽归一化):浅目标会放大
+                                     // 角度灵敏度(16:9 下最浅前视时 45° 仅需 5.6%
+                                     // 幅宽,低于死区),角度超限还须 |offset| ≥ 此值
+                                     // 才强制偏移(与死区同量级);截断/障碍路径不受此限
   } line;
 
   // 播报节奏(ms)
@@ -61,51 +67,56 @@ struct NavConfig {
 
   // seg 结果最大新鲜度(ms),超过视为感知无效
   int max_result_age_ms = 1000;
-
-  // M3 LK 光流稳像:seg 更新间隙按帧间全局位移外推走廊偏移,并抑制单次跳变
-  struct StabCfg {
-    bool enable = true;
-    int scale = 4;                // Y 下采样倍数(LK 输入 = 帧/scale)
-    int levels = 3;               // 金字塔层数
-    float inlier_min = 0.40f;     // 内点率下限,低于视为位移不可信(本帧不外推)
-    float max_disp_norm = 0.25f;  // 单帧位移上限(帧宽比例),超限视为无效
-    float jump = 0.06f;           // |原始-预测| 超过此值视为可疑跳变
-    float accept = 0.6f;          // 正常融合增益(0~1)
-  } stab;
 };
 
 enum class NavState { Straight = 0, VeerLeft, VeerRight, Stop, CorridorLost, SensorWarn };
 enum class NavSide { None = 0, Left, Center, Right };
 enum class NavUrgency { Info = 0, Warn, Critical };
 
+// 强制偏移(绕过死区播报偏移)的触发原因:决策层按它分档计时,日志/info 条用它归因
+enum class PromptReason {
+  None = 0,   // 无强制偏移(正常死区仲裁)
+  Angle,      // EMA 目标方向角超限(且过横向下限)
+  Truncated,  // 连线离开锁定区域(掩码断裂超容忍)
+  Blocked,    // 连线撞 det 障碍(安全相关,快档)
+  Shallow,    // 锁定区域过浅,无可用前视目标(低头/远端截断)
+};
+
+inline const char* nav_prompt_reason_name(PromptReason r) {
+  switch (r) {
+    case PromptReason::None: return "none";
+    case PromptReason::Angle: return "angle";
+    case PromptReason::Truncated: return "trunc";
+    case PromptReason::Blocked: return "blocked";
+    case PromptReason::Shallow: return "shallow";
+  }
+  return "?";
+}
+
 struct NavObstacle {
   NavSide side = NavSide::None;
   float dist_m = -1.f;      // 距离(米,深度众数);<0 = 未知
   float block_ratio = 0.f;  // 障碍底边行:bbox 与走廊交叠宽 / 走廊宽
   float cx_norm = 0.f;      // bbox 中心 x(帧宽归一化),STOP 原因日志用
-  int cls = -1;
+  int cls = 0;
 };
 
 struct NavPerception {
   bool valid = false;
   int64_t t_us = 0;  // CLOCK_MONOTONIC 微秒(决策滞回时间基)
   int64_t frame_seq = -1;
+  int seg_age_ms = 0;  // seg 结果年龄(采集→决策,诊断)
   bool corridor_found = false;
-  float offset_norm = 0.f;  // 转向横向量(帧宽归一化,右正):连线模式=目标x-锚点x
-  float width_norm = 0.f;   // 锚点行走廊宽(帧宽归一化)
-  // 连线模式诊断(overlay/日志)
-  bool line_ok = false;       // 有目标廊道可画(截断也照实画)
-  bool line_blocked = false;  // 截断由 det 障碍造成
-  bool offset_prompt = false; // 角度超限或廊道被截断 → 决策层强制播报偏移
-  bool line_truncated = false;  // 廊道被截断(离开锁定区域或撞障碍)
-  float angle_deg = 0.f;      // 采用目标的方向角(右正)
-  float prompt_offset = 0.f;  // 提示偏移方向量(最深目标 x - 锚点 x)
-  // 引导参考点(未过稳像;连线模式视觉目标点过 EMA),overlay 可视化用
+  float offset_norm = 0.f;   // 横向偏移(帧宽归一化,右正)= EMA 目标 x - 锚点 x
+  float width_norm = 0.f;    // 锚点行走廊宽(帧宽归一化,诊断)
+  float angle_deg = 0.f;     // EMA 目标方向角(右正)——决策值
+  float raw_angle_deg = 0.f; // 逐帧原始方向角(诊断对照,不参与决策)
+  PromptReason prompt_reason = PromptReason::None;  // ≠None → 强制偏移路径
+  bool line_ok = false;      // 有目标廊道可画(截断也照实画,提示与画面一致)
+  // 引导目标点(EMA 后,判定与显示同一点),overlay 可视化用
   bool point_valid = false;
-  float point_x = 0.f, point_y = 0.f;   // 目标/参考点(原图归一化)
-  float row_lo = 0.f, row_hi = 0.f;     // 该行走廊/带宽区间(原图归一化 x)
-  float anchor_x = 0.5f, anchor_y = 1.f;  // 固定锚点半圆圆心(原图归一化)
-  float anchor_radius = 0.f;            // 锚点半圆半径(帧宽归一化)
+  float point_x = 0.f, point_y = 0.f;   // 目标点(原图归一化)
+  float row_lo = 0.f, row_hi = 0.f;     // 目标行处带宽区间(原图归一化 x)
   int obstacle_count = 0;
   NavObstacle obstacles[4];  // obstacle.h 填充,按距离近->远
 };
@@ -116,7 +127,7 @@ struct NavEvent {
   NavUrgency urgency = NavUrgency::Info;
   float offset_norm = 0.f;
   float dist_m = -1.f;  // STOP 时主要障碍距离
-  int cls = -1;
+  int cls = 0;
   int64_t t_us = 0;
   int64_t frame_seq = -1;
 };

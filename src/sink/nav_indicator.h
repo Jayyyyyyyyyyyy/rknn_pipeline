@@ -14,7 +14,7 @@
 struct NavIndicator {
   bool show = false;
   NavState state = NavState::Straight;
-  float offset = 0.f;      // EMA 偏移(帧宽归一化,右正;仅用于参考点配色)
+  float offset = 0.f;      // EMA 目标派生偏移(帧宽归一化,右正;与决策同源,参考点配色用)
   float deadband = 0.03f;
   float strong = 0.05f;
   // 近端走廊参考点原始值(原图归一化,未过稳像):区间线 + 中点靶标

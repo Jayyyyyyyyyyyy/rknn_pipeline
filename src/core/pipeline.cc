@@ -91,7 +91,6 @@ bool Pipeline::load_yaml(const std::string& path, std::string* err) {
     if (auto o = m->get("offset")) {
       cfg_.nav.deadband = o->float_("deadband", cfg_.nav.deadband);
       cfg_.nav.strong = o->float_("strong", cfg_.nav.strong);
-      cfg_.nav.ema_alpha = o->float_("ema", cfg_.nav.ema_alpha);
     }
     if (auto h = m->get("hysteresis")) {
       cfg_.nav.lost_enter_ms = h->int_("lost_enter_ms", cfg_.nav.lost_enter_ms);
@@ -99,11 +98,12 @@ bool Pipeline::load_yaml(const std::string& path, std::string* err) {
       cfg_.nav.stop_enter_ms = h->int_("stop_enter_ms", cfg_.nav.stop_enter_ms);
       cfg_.nav.stop_exit_ms = h->int_("stop_exit_ms", cfg_.nav.stop_exit_ms);
       cfg_.nav.stop_hold_ms = h->int_("stop_hold_ms", cfg_.nav.stop_hold_ms);
-      cfg_.nav.veer_prompt_enter_ms =
-          h->int_("veer_prompt_enter_ms", cfg_.nav.veer_prompt_enter_ms);
+      cfg_.nav.veer_prompt_blocked_ms =
+          h->int_("veer_prompt_blocked_ms", cfg_.nav.veer_prompt_blocked_ms);
+      cfg_.nav.veer_prompt_angle_ms =
+          h->int_("veer_prompt_angle_ms", cfg_.nav.veer_prompt_angle_ms);
     }
     if (auto l = m->get("line")) {
-      cfg_.nav.line.enable = l->bool_("enable", cfg_.nav.line.enable);
       cfg_.nav.line.anchor_cx = l->float_("anchor_cx", cfg_.nav.line.anchor_cx);
       cfg_.nav.line.anchor_radius = l->float_("anchor_radius", cfg_.nav.line.anchor_radius);
       cfg_.nav.line.max_angle_deg = l->float_("max_angle_deg", cfg_.nav.line.max_angle_deg);
@@ -112,6 +112,8 @@ bool Pipeline::load_yaml(const std::string& path, std::string* err) {
       cfg_.nav.line.min_reach_y = l->float_("min_reach_y", cfg_.nav.line.min_reach_y);
       cfg_.nav.line.ema_alpha = l->float_("ema_alpha", cfg_.nav.line.ema_alpha);
       cfg_.nav.line.fail_tol = l->float_("fail_tol", cfg_.nav.line.fail_tol);
+      cfg_.nav.line.angle_min_offset =
+          l->float_("angle_min_offset", cfg_.nav.line.angle_min_offset);
     }
     if (auto a = m->get("announce")) {
       cfg_.nav.event_min_interval_ms = a->int_("min_interval_ms", cfg_.nav.event_min_interval_ms);
@@ -124,15 +126,6 @@ bool Pipeline::load_yaml(const std::string& path, std::string* err) {
     cfg_.nav.obstacle_side_thresh =
         m->float_("obstacle_side_thresh", cfg_.nav.obstacle_side_thresh);
     cfg_.nav.max_result_age_ms = m->int_("max_result_age_ms", cfg_.nav.max_result_age_ms);
-    if (auto s = m->get("stab")) {
-      cfg_.nav.stab.enable = s->bool_("enable", cfg_.nav.stab.enable);
-      cfg_.nav.stab.scale = s->int_("scale", cfg_.nav.stab.scale);
-      cfg_.nav.stab.levels = s->int_("levels", cfg_.nav.stab.levels);
-      cfg_.nav.stab.inlier_min = s->float_("inlier_min", cfg_.nav.stab.inlier_min);
-      cfg_.nav.stab.max_disp_norm = s->float_("max_disp_norm", cfg_.nav.stab.max_disp_norm);
-      cfg_.nav.stab.jump = s->float_("jump", cfg_.nav.stab.jump);
-      cfg_.nav.stab.accept = s->float_("accept", cfg_.nav.stab.accept);
-    }
   }
   if (auto list = root->get("models")) {
     cfg_.models.clear();
@@ -211,16 +204,14 @@ bool Pipeline::setup(std::string* err) {
       return false;
     }
     if (!nav_.setup(cfg_.nav, err)) return false;
-    if (cfg_.nav.stab.enable) {
+    // 光流已降级为纯诊断(RKNN_FLOW_DEBUG 开启才跑):不参与 nav 决策,
+    // 逐帧 [flw] 日志按 seq 与 [nvs]/[nvl] 离线对齐,用于头动误报归因
+    flow_diag_ = std::getenv("RKNN_FLOW_DEBUG") != nullptr;
+    if (flow_diag_) {
       FlowParams fp;
-      fp.scale = std::max(1, cfg_.nav.stab.scale);
-      fp.levels = std::max(1, cfg_.nav.stab.levels);
-      fp.inlier_min = cfg_.nav.stab.inlier_min;
-      fp.max_disp_norm = cfg_.nav.stab.max_disp_norm;
       flow_.configure(fp);
-      LOGI("[nav] LK 稳像: scale=%d levels=%d inlier=%.2f max_disp=%.2f jump=%.3f accept=%.2f\n",
-           fp.scale, fp.levels, fp.inlier_min, fp.max_disp_norm, cfg_.nav.stab.jump,
-           cfg_.nav.stab.accept);
+      LOGI("[nav] 光流诊断开启: scale=%d levels=%d(逐帧 [flw] 日志,不参与决策)\n", fp.scale,
+           fp.levels);
     } else {
       flow_.reset();
     }
@@ -331,8 +322,8 @@ void Pipeline::start() {
   // 输出链路(overlay + RGA 合成 + MPP 编码)单独一个线程,解码线程不再被编码拖住
   if (!cfg_.out_mp4.empty() || !cfg_.rtsp_url.empty())
     sink_th_ = std::thread([this] { sink_loop(); });
-  // LK 光流单独一个线程:解码线程只等结果(与 dispatch/RGA/NPU 并行)
-  if (cfg_.nav.enable && cfg_.nav.stab.enable)
+  // 光流诊断线程(仅 RKNN_FLOW_DEBUG):与 dispatch / RGA / NPU 并行,结果只打日志
+  if (flow_diag_)
     flow_th_ = std::thread([this] { flow_loop(); });
 }
 
@@ -391,10 +382,8 @@ void Pipeline::decode_loop() {
     DecodedFrame df;
     if (!src_->next(df)) break;
     Frame f = Frame::share(std::move(df), src_.get());
-    // M3:LK 稳像交给独立线程(与 dispatch / RGA / NPU 并行);这里只推任务,不等待 ——
-    // nav 用最近 2 帧内的结果做间隙外推(见下方 latest_flow)
-    const bool flow_on = cfg_.nav.enable && cfg_.nav.stab.enable;
-    if (flow_on && f.raw().ptr) {
+    // 光流诊断:推帧给独立线程(仅 RKNN_FLOW_DEBUG),nav 不消费其结果
+    if (flow_diag_ && f.raw().ptr) {
       FlowJob fj;
       fj.frame = f;  // +1 引用,光流线程算完自己释放
       fj.seq = f.seq();
@@ -414,11 +403,8 @@ void Pipeline::decode_loop() {
     if (want_out || cfg_.nav.enable) changed = agg_.latest_if_newer(last_ver, draw);
     if (changed) annotate_depth(draw, depth_max_age_ns);  // 框内最近深度面 -> Det::dist(米)
     if (cfg_.nav.enable) {
-      FlowMotion flow_m;
-      if (flow_on) flow_m = latest_flow(f.seq());
       NavEvent ev;
-      if (nav_.update(draw, src_->width(), src_->height(), now_ns() / 1000,
-                      flow_on ? &flow_m : nullptr, &ev)) {
+      if (nav_.update(draw, src_->width(), src_->height(), now_ns() / 1000, &ev)) {
         if (ev.dist_m >= 0.f)
           LOGI("[nav] %s (state=%s side=%s offset=%+.3f urg=%s dist=%.1fm frame=%lld)\n",
                nav_event_text(ev), nav_state_name(ev.state), nav_side_name(ev.side),
@@ -482,24 +468,24 @@ void Pipeline::decode_loop() {
         ind.show = st == NavState::Straight || st == NavState::VeerLeft ||
                    st == NavState::VeerRight || st == NavState::Stop;
         ind.state = st;
-        ind.offset = nav_.ema_offset();
+        const NavPerception& np = nav_.perception();
+        ind.offset = np.offset_norm;  // EMA 目标派生偏移(判定与显示同源)
         ind.deadband = cfg_.nav.deadband;
         ind.strong = cfg_.nav.strong;
-        const NavPerception& np = nav_.perception();
         ind.point_valid = np.point_valid;
         ind.point_x = np.point_x;
         ind.point_y = np.point_y;
         ind.row_lo = np.row_lo;
         ind.row_hi = np.row_hi;
         ind.line_ok = np.line_ok;
-        ind.anchor_x = np.anchor_x;
-        ind.anchor_y = np.anchor_y;
-        ind.anchor_radius = np.anchor_radius;
+        ind.anchor_x = cfg_.nav.line.anchor_cx;
+        ind.anchor_y = 1.0f;
+        ind.anchor_radius = cfg_.nav.line.anchor_radius;
         ind.band_half = cfg_.nav.line.band_half;
 
         // 左上角信息条:触发条件 + 触发数值 + 帧号(标定/联调时逐帧可查)
         char l0[160], l1[48];
-        const float ema = nav_.ema_offset();
+        const float off = np.offset_norm;  // EMA 目标派生偏移(与决策同源)
         if (st == NavState::Stop) {
           // 决策侧 STOP 障碍选择(与 decision.h is_blocking 同判据):近距且
           // 正前方或占道比 >= stop_block;显示它就是本次 STOP 的触发数值
@@ -522,27 +508,32 @@ void Pipeline::decode_loop() {
         } else if (st == NavState::SensorWarn) {
           snprintf(l0, sizeof l0, "感知异常(seg>%dms)", cfg_.nav.max_result_age_ms);
         } else if (st == NavState::Straight) {
-          snprintf(l0, sizeof l0, "直行 |off|=%.3f < db %.3f", std::fabs(ema),
+          snprintf(l0, sizeof l0, "直行 |off|=%.3f < db %.3f", std::fabs(off),
                    cfg_.nav.deadband);
-        } else if (np.offset_prompt && np.line_truncated) {
+        } else if (np.prompt_reason == PromptReason::Blocked ||
+                   np.prompt_reason == PromptReason::Truncated) {
           // 强制偏移路径:廊道截断(撞 det 障碍或离开锁定区域),绕过死区
           snprintf(l0, sizeof l0, "%s%s ang=%.1f off=%+.3f",
                    st == NavState::VeerLeft ? "偏左(截断" : "偏右(截断",
-                   np.line_blocked ? "/撞障碍)" : ")", np.angle_deg, ema);
-        } else if (np.offset_prompt) {
+                   np.prompt_reason == PromptReason::Blocked ? "/撞障碍)" : ")", np.angle_deg,
+                   off);
+        } else if (np.prompt_reason == PromptReason::Shallow) {
+          snprintf(l0, sizeof l0, "%s(区域过浅) off=%+.3f",
+                   st == NavState::VeerLeft ? "偏左" : "偏右", off);
+        } else if (np.prompt_reason == PromptReason::Angle) {
           snprintf(l0, sizeof l0, "%s ang=%.1f>%.0f off=%+.3f",
                    st == NavState::VeerLeft ? "偏左(超角" : "偏右(超角",
-                   std::fabs(np.angle_deg), cfg_.nav.line.max_angle_deg, ema);
+                   std::fabs(np.angle_deg), cfg_.nav.line.max_angle_deg, off);
         } else {
-          // 普通判定路径。注意施密特滞回:状态已处于偏移时,EMA 在 [0.6db, db)
+          // 普通判定路径。注意施密特滞回:状态已处于偏移时,offset 在 [0.6db, db)
           // 区间仍保持偏移(退出要降到 0.6db 以下)——此时写"保持",不写 >= db
-          if (std::fabs(ema) < cfg_.nav.deadband)
+          if (std::fabs(off) < cfg_.nav.deadband)
             snprintf(l0, sizeof l0, "%s off=%+.3f 保持(退出<%.3f)",
-                     st == NavState::VeerLeft ? "偏左" : "偏右", ema,
+                     st == NavState::VeerLeft ? "偏左" : "偏右", off,
                      cfg_.nav.deadband * 0.6f);
           else
             snprintf(l0, sizeof l0, "%s off=%+.3f >= db %.3f",
-                     st == NavState::VeerLeft ? "偏左" : "偏右", ema, cfg_.nav.deadband);
+                     st == NavState::VeerLeft ? "偏左" : "偏右", off, cfg_.nav.deadband);
         }
         snprintf(l1, sizeof l1, "f=%ld", (long)keep.seq());
         nav_info = std::string(l0) + "\n" + l1;
@@ -703,10 +694,10 @@ void Pipeline::stop() {
   if (flow_th_.joinable()) flow_th_.join();
 }
 
-// 光流线程:金字塔 LK 在这里跑(原来内联在解码线程),与 dispatch / RGA / NPU 并行
+// 光流诊断线程:金字塔 LK 在这里跑,结果只打日志(逐帧 [flw] + 每秒 [flow] 耗时统计),
+// 不参与 nav 决策;离线按 seq 与 [nvs]/[nvl] 对齐做头动归因(调参结束后整体删除)
 void Pipeline::flow_loop() {
   ThreadPool::pin_cpu(cfg_.cpu_a55[2]);
-  const bool dbg = std::getenv("RKNN_FLOW_DEBUG") != nullptr;
   int dbg_n = 0;
   double ms = 0.0, sync_ms = 0.0, comp_ms = 0.0;
   FlowJob job;
@@ -722,25 +713,13 @@ void Pipeline::flow_loop() {
       sync_ms = sync_ms * 0.9 + (t1 - t0) / 1e6 * 0.1;
       comp_ms = comp_ms * 0.9 + (t2 - t1) / 1e6 * 0.1;
       ms = ms * 0.9 + (now_ns() - t0) / 1e6 * 0.1;
-      // RKNN_FLOW_DEBUG=1:每秒一行光流统计(否则零开销)
-      if (dbg && m.ok && ++dbg_n % 30 == 0)
-        LOGI("[flow] dx=%+.1f dy=%+.1fpx inlier=%.2f pts=%d avg=%.2fms (sync=%.2f comp=%.2f)\n",
-             m.dx, m.dy, m.inlier, m.points, ms, sync_ms, comp_ms);
-      {
-        std::lock_guard<std::mutex> lk(flow_mu_);
-        flow_result_ = m;
-        flow_seq_ = job.seq;
-      }
-      flow_cv_.notify_all();
+      LOGI("[flw] seq=%ld dx=%+.2f dy=%+.2f inlier=%.2f pts=%d ok=%d\n", job.seq, m.dx, m.dy,
+           m.inlier, m.points, m.ok ? 1 : 0);
+      if (++dbg_n % 30 == 0)
+        LOGI("[flow] avg=%.2fms (sync=%.2f comp=%.2f)\n", ms, sync_ms, comp_ms);
     }
     job.frame.release();
   }
-}
-
-// 取最近的光流结果;落后超过 2 帧就当没有(该帧不外推,避免用陈旧位移)
-FlowMotion Pipeline::latest_flow(long seq) {
-  std::lock_guard<std::mutex> lk(flow_mu_);
-  return (flow_seq_ >= seq - 2) ? flow_result_ : FlowMotion{};
 }
 
 // 输出线程:解码线程推什么就画什么、编什么(队列满时解码线程等,不丢帧)

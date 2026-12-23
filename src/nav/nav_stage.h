@@ -1,11 +1,15 @@
 #pragma once
 // NavStage:把聚合结果里的 seg 类别图喂给锚点区域锁定 + 连线引导 + 决策,产出播报事件。
 // 数据流(每帧):
-//   det 合并(多模型) -> 类别图擦除 det 框(guide/corridor 用)
+//   det 合并(多模型) -> 类别图擦除 det 框
 //   -> nav_lock_region(固定锚点半圆锁定可行走连通域) -> nav_corridor_scan(锁定区域行扫描)
-//   -> nav_guide_select(区域最深点 + 廊道校验,角度超限/截断提示偏移)
+//   -> nav_guide_select(区域最深点 + 廊道校验,逐帧原始几何量)
+//   -> 目标点向量 EMA(唯一平滑源;丢失/闪变期保持不重置)
+//   -> 由 EMA 目标统一派生 angle/offset/prompt_reason —— 判定与显示是同一条线
 //   -> nav_fuse_obstacles(原始类别图,占道比/侧向) -> NavDecision(滞回状态机)
+// 光流不参与决策(已降级为诊断线程,见 pipeline flow_loop);nav 不感知光流存在。
 // 在 decode_loop 内联调用(纯 CPU);时间戳由调用方注入,便于单测。
+#include <cmath>
 #include <cstdlib>
 #include <memory>
 #include <string>
@@ -13,11 +17,10 @@
 
 #include "corridor.h"
 #include "decision.h"
-#include "flow_lk.h"  // FlowMotion
 #include "guide.h"
 #include "nav_types.h"
 #include "obstacle.h"
-#include "offset_stab.h"
+#include "target_ema.h"
 #include "../core/types.h"  // JoinedFrame / Result / ModelKind
 
 class NavStage {
@@ -33,24 +36,22 @@ class NavStage {
       return false;
     }
     dec_ = std::make_unique<NavDecision>(cfg_);
-    stab_.configure(cfg_.stab.jump, cfg_.stab.accept);
-    if (!cfg_.stab.enable) stab_.reset();
-    last_seg_seq_ = -1;
+    smoother_.reset();
     return true;
   }
 
-  // 每帧调用;flow 可为空(稳像关闭或无光流)。返回 true = 产生新播报事件(*ev 有效)
-  bool update(const JoinedFrame& j, int frame_w, int frame_h, int64_t now_us,
-              const FlowMotion* flow, NavEvent* ev) {
+  // 每帧调用。返回 true = 产生新播报事件(*ev 有效)
+  bool update(const JoinedFrame& j, int frame_w, int frame_h, int64_t now_us, NavEvent* ev) {
     const bool dbg = std::getenv("RKNN_NAV_DEBUG") != nullptr;
     const Result* r = find_seg(j);
+    const int64_t cap_us = r && r->t_capture_ns > 0 ? r->t_capture_ns / 1000 : 0;
     const bool fresh =
         r && r->ok && !r->data.mask.empty() && r->data.mask_w > 0 && r->data.mask_h > 0 &&
-        r->t_capture_ns > 0 &&
-        now_us - r->t_capture_ns / 1000 <= (int64_t)cfg_.max_result_age_ms * 1000;
+        cap_us > 0 && now_us - cap_us <= (int64_t)cfg_.max_result_age_ms * 1000;
     perc_ = NavPerception{};
     perc_.t_us = now_us;
     if (fresh) {
+      perc_.seg_age_ms = (int)((now_us - cap_us) / 1000);
       PathMaskView v;
       v.mask = r->data.mask.data();
       v.w = r->data.mask_w;
@@ -79,88 +80,47 @@ class NavStage {
 
       CorridorResult c;
       GuideResult g;
-      RegionLock rl;
-      if (cfg_.line.enable) {
-        // 固定锚点半圆锁定可行走连通域;目标点与廊道都只在这块区域里取
-        rl = nav_lock_region(v, cfg_.path_class, as, &region_buf_, &flood_stack_);
-        if (rl.found) {
-          PathMaskView vr = v;
-          vr.mask = region_buf_.data();
-          c = nav_corridor_scan(vr, kRegionClass, cfg_.row_top, cfg_.row_bottom,
-                                cfg_.check_rows, cfg_.check_min);
-          NavLineParams lp;
-          lp.band_half = cfg_.line.band_half;
-          lp.stride_rows = cfg_.line.stride_rows;
-          lp.min_reach_y = cfg_.line.min_reach_y;
-          lp.max_angle_deg = cfg_.line.max_angle_deg;
-          lp.fail_ratio_tol = std::clamp(cfg_.line.fail_tol, 0.f, 1.f);
-          const PathMaskBounds mb = nav_mask_bounds(v);
-          lp.anchor_skip_px = (int)std::lround(as.radius * mb.src_w * mb.sx);
-          g = nav_guide_select(vr, scratch_, c, as, lp);
-        }
-        perc_.offset_norm = g.offset_norm;
-        perc_.line_ok = g.line_ok;
-        perc_.line_blocked = g.blocked;
-        perc_.offset_prompt = g.offset_prompt;
-        perc_.line_truncated = g.truncated;
-        perc_.prompt_offset = g.prompt_offset;
-        perc_.angle_deg = g.angle_deg;
-        perc_.point_valid = g.line_ok;
-        perc_.point_x = g.target_x_norm;
-        perc_.point_y = g.target_y_norm;
-        perc_.row_lo = g.lo_norm;
-        perc_.row_hi = g.hi_norm;
-        perc_.anchor_x = as.cx;
-        perc_.anchor_y = as.cy;
-        perc_.anchor_radius = as.radius;
-      } else {
-        c = nav_corridor_scan(v, cfg_.path_class, cfg_.row_top, cfg_.row_bottom, cfg_.check_rows,
+      RegionLock rl = nav_lock_region(v, cfg_.path_class, as, &region_buf_, &flood_stack_);
+      if (rl.found) {
+        PathMaskView vr = v;
+        vr.mask = region_buf_.data();
+        c = nav_corridor_scan(vr, kRegionClass, cfg_.row_top, cfg_.row_bottom, cfg_.check_rows,
                               cfg_.check_min);
-        // 退化:近端行走廊中点相对画面中心的偏移
-        perc_.offset_norm = c.anchor_x - 0.5f;
-        perc_.point_valid = c.found;
-        perc_.point_x = c.anchor_x;
-        perc_.point_y = c.anchor_y;
-        perc_.row_lo = c.anchor_lo;
-        perc_.row_hi = c.anchor_hi;
-        perc_.anchor_x = c.anchor_x;
-        perc_.anchor_y = c.anchor_y;
+        NavLineParams lp;
+        lp.band_half = cfg_.line.band_half;
+        lp.stride_rows = cfg_.line.stride_rows;
+        lp.min_reach_y = cfg_.line.min_reach_y;
+        lp.fail_ratio_tol = std::clamp(cfg_.line.fail_tol, 0.f, 1.f);
+        const PathMaskBounds mb = nav_mask_bounds(v);
+        lp.anchor_skip_px = (int)std::lround(as.radius * mb.src_w * mb.sx);
+        g = nav_guide_select(vr, scratch_, c, as, lp);
       }
+
+      // 目标点向量 EMA:唯一平滑源(丢失/闪变期保持不重置,替代旧跳变抑制);
+      // 判定量统一从 EMA 目标派生(显示画的和决策判的是同一条线)
+      if (g.line_ok) smoother_.update(g, cfg_.line.ema_alpha);
+      const float off = smoother_.offset(as.cx);
+      const float ang = smoother_.angle_deg(as.cx, as.cy, frame_w > 0 ? frame_w : 1,
+                                            frame_h > 0 ? frame_h : 1);
+
       perc_.valid = true;
       perc_.frame_seq = r->frame_seq;
       perc_.corridor_found = c.found;
       perc_.width_norm = c.found ? c.anchor_hi - c.anchor_lo : 0.f;
+      perc_.line_ok = g.line_ok;
+      perc_.offset_norm = off;
+      perc_.angle_deg = ang;
+      perc_.raw_angle_deg = g.angle_deg;
+      perc_.point_valid = smoother_.init;
+      perc_.point_x = smoother_.init ? smoother_.px : as.cx;
+      perc_.point_y = smoother_.init ? smoother_.py : as.cy;
+      perc_.row_lo = g.lo_norm;
+      perc_.row_hi = g.hi_norm;
 
-      // 视觉目标点 EMA:分割逐帧变动时连线不抖;决策侧 offset 仍走下方稳像
-      if (cfg_.line.enable && g.line_ok) {
-        if (!ema_init_) {
-          ema_px_ = g.target_x_norm;
-          ema_py_ = g.target_y_norm;
-          ema_init_ = true;
-        } else if (cfg_.line.ema_alpha > 0.f) {
-          const float a = std::min(1.f, cfg_.line.ema_alpha);
-          ema_px_ += (g.target_x_norm - ema_px_) * a;
-          ema_py_ += (g.target_y_norm - ema_py_) * a;
-        }
-        perc_.point_x = ema_px_;
-        perc_.point_y = ema_py_;
-      } else {
-        ema_init_ = false;
-      }
-
-      // 稳像:同一 seg 结果在间隙帧上用光流外推;新结果融合并抑制跳变
-      if (cfg_.stab.enable) {
-        if (r->frame_seq != last_seg_seq_) {
-          last_seg_seq_ = r->frame_seq;
-          if (c.found)
-            stab_.on_seg(perc_.offset_norm);
-          else
-            stab_.on_lost();
-        } else if (flow && flow->ok && frame_w > 0) {
-          stab_.on_frame(true, flow->dx / (float)frame_w);
-        }
-        if (c.found) perc_.offset_norm = stab_.offset();
-      }
+      // 强制偏移原因分级(decision 按 reason 双档计时;几何含义见 target_ema.h)
+      perc_.prompt_reason = nav_prompt_classify(g, ang, off, cfg_.line.max_angle_deg,
+                                                cfg_.line.angle_min_offset);
+      const PromptReason reason = perc_.prompt_reason;
 
       perc_.obstacle_count =
           nav_fuse_obstacles(v_raw, cfg_.path_class, scratch_, c, cfg_.obstacle_side_thresh,
@@ -168,17 +128,17 @@ class NavStage {
 
       if (dbg) {
         fprintf(stderr,
-                "[nvd] seq=%lld region=%d overlap=%d px=%d found=%d anchor=(%.3f,%.3f) "
+                "[nvd] seq=%lld age=%dms region=%d overlap=%d px=%d found=%d "
                 "w=%.3f far_y=%.3f\n",
-                (long long)perc_.frame_seq, rl.found ? 1 : 0, rl.overlap_px, rl.region_px,
-                c.found ? 1 : 0, perc_.anchor_x, perc_.anchor_y, perc_.width_norm, c.far_y);
-        if (cfg_.line.enable)
-          fprintf(stderr,
-                  "[nvl] ok=%d prompt=%d trunc=%d blocked=%d row=%d ang=%.1f off=%.4f "
-                  "tgt=(%.3f,%.3f) band=[%.3f,%.3f]\n",
-                  g.line_ok ? 1 : 0, g.offset_prompt ? 1 : 0, g.truncated ? 1 : 0,
-                  g.blocked ? 1 : 0, g.picked_row, g.angle_deg, g.offset_norm, g.target_x_norm,
-                  g.target_y_norm, g.lo_norm, g.hi_norm);
+                (long long)perc_.frame_seq, perc_.seg_age_ms, rl.found ? 1 : 0, rl.overlap_px,
+                rl.region_px, c.found ? 1 : 0, perc_.width_norm, c.far_y);
+        fprintf(stderr,
+                "[nvl] ok=%d reason=%s trunc=%d blocked=%d row=%d raw_ang=%.1f ema_ang=%.1f "
+                "off=%+.4f tgt=(%.3f,%.3f) band=[%.3f,%.3f] prompt_ms=%lld\n",
+                g.line_ok ? 1 : 0, nav_prompt_reason_name(reason), g.truncated ? 1 : 0,
+                g.blocked ? 1 : 0, g.picked_row, g.angle_deg, ang, off, perc_.point_x,
+                perc_.point_y, g.lo_norm, g.hi_norm,
+                (long long)(dec_ ? dec_->prompt_streak_ms(now_us) : 0));
         for (int i = 0; i < perc_.obstacle_count; ++i) {
           const NavObstacle& o = perc_.obstacles[i];
           fprintf(stderr, "[nvo] i=%d side=%s dist=%.2f block=%.2f cx=%.3f cls=%d\n", i,
@@ -188,14 +148,13 @@ class NavStage {
     }
     const bool emitted = dec_->update(perc_, ev);
     if (dbg && emitted)
-      fprintf(stderr, "[nvs] seq=%lld st=%s side=%s off=%.4f dist=%.2f cls=%d\n",
+      fprintf(stderr, "[nvs] seq=%lld st=%s side=%s off=%.4f reason=%s dist=%.2f cls=%d\n",
               (long long)ev->frame_seq, nav_state_name(ev->state), nav_side_name(ev->side),
-              ev->offset_norm, ev->dist_m, ev->cls);
+              ev->offset_norm, nav_prompt_reason_name(perc_.prompt_reason), ev->dist_m, ev->cls);
     return emitted;
   }
 
   NavState display_state() const { return dec_ ? dec_->state() : NavState::Straight; }
-  float ema_offset() const { return dec_ ? dec_->ema_offset() : 0.f; }
   const NavPerception& perception() const { return perc_; }
 
  private:
@@ -212,12 +171,9 @@ class NavStage {
   NavConfig cfg_;
   std::unique_ptr<NavDecision> dec_;
   NavPerception perc_;
-  OffsetStab stab_;
-  int64_t last_seg_seq_ = -1;
   std::vector<Det> scratch_;      // 多模型 det 合并缓冲(复用,避免每帧分配)
   std::vector<uint8_t> mask_erased_;  // 擦除 det 框后的类别图副本(复用)
   std::vector<uint8_t> region_buf_;   // 锚点半圆锁定的连通域(1=锁定区域)
   std::vector<int> flood_stack_;      // 连通域展开栈(复用)
-  float ema_px_ = 0.f, ema_py_ = 0.f;  // 视觉目标点 EMA 状态
-  bool ema_init_ = false;
+  NavTargetSmoother smoother_;        // 目标点 EMA(唯一平滑源)
 };

@@ -1,6 +1,6 @@
 // nav 单测:走廊扫描(letterbox/k-of-n/连通域吸附/中线点列) + det 框擦除
 // + 固定锚点区域锁定/连线校验/区域最深点引导 + 障碍融合(侧向/占道比) + 决策状态机
-// (双阈值/滞回/stop_block/stop_hold/节流) + LK 光流/偏移稳像/导航指示器。
+// (双阈值/滞回/stop_block/stop_hold/双档强制偏移计时/节流) + LK 光流/导航指示器。
 // 全部 header-only(nav_types/corridor/guide/obstacle/decision),x86 免链接直接跑。
 #include <cmath>
 #include <cstdio>
@@ -16,7 +16,7 @@
 #include "nav_types.h"
 #include "obstacle.h"
 #include "region.h"
-#include "offset_stab.h"
+#include "target_ema.h"
 
 #define CHECK(cond) do { if (!(cond)) { std::fprintf(stderr, "FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond); std::exit(1); } } while (0)
 
@@ -285,7 +285,6 @@ static void test_guide_select() {
   p.band_half = 0.03f;
   p.stride_rows = 2;
   p.min_reach_y = 0.10f;
-  p.max_angle_deg = 45.f;
   AnchorSpec a;  // 固定锚点:画面底部中心小半圆
   a.cx = 0.5f;
   a.cy = 1.0f;
@@ -306,7 +305,7 @@ static void test_guide_select() {
     std::vector<uint8_t> m(200 * 200, 2);
     fill_rect(m, 200, 60, 100, 140, 199, 1);
     auto g = guide(m, {});
-    CHECK(g.corridor_ok && g.line_ok && !g.offset_prompt && !g.truncated);
+    CHECK(g.corridor_ok && g.line_ok && !g.truncated);
     CHECK(g.picked_row == 9);
     CHECK(near(g.offset_norm, 0.f));
     CHECK(near(g.target_x_norm, 0.5f));
@@ -318,7 +317,7 @@ static void test_guide_select() {
     std::vector<uint8_t> m(200 * 200, 2);
     fill_rect(m, 200, 60, 130, 140, 199, 1);
     auto g = guide(m, {});
-    CHECK(g.line_ok && !g.offset_prompt);
+    CHECK(g.line_ok && !g.truncated);
     CHECK(near(g.target_y_norm, 0.6667f, 3e-3f));
     CHECK(near(g.target_x_norm, 0.5f));
   }
@@ -332,7 +331,7 @@ static void test_guide_select() {
     dets.push_back(mk_det(90, 120, 110, 160, 2.0f, 3));
     auto g = guide(m, dets);
     CHECK(g.corridor_ok && g.line_ok);
-    CHECK(g.offset_prompt && g.truncated && g.blocked);
+    CHECK(g.truncated && g.blocked);
     CHECK(g.picked_row == 9);
     CHECK(near(g.target_y_norm, 0.5f, 3e-3f));
     CHECK(near(g.target_x_norm, 0.5f));
@@ -346,14 +345,15 @@ static void test_guide_select() {
       fill_rect(m, 200, ctr - 10, y, ctr + 10, y, 1);
     }
     auto g = guide(m, {});
-    CHECK(g.corridor_ok && g.line_ok && !g.offset_prompt);
+    CHECK(g.corridor_ok && g.line_ok && !g.truncated);
     CHECK(g.offset_norm > 0.05f);
     CHECK(g.angle_deg > 5.f && g.angle_deg < 45.f);
     CHECK(near(g.target_x_norm, 0.6f, 2e-2f));
     CHECK(near(g.target_y_norm, 0.5f, 3e-3f));
   }
 
-  // 陡斜廊道(中心 100 -> 180,rows 124..199):廊道仍在域内,但方向角 > 45° → 提示偏移
+  // 陡斜廊道(中心 100 -> 180,rows 124..199):廊道仍在域内,原始方向角 > 45°
+  //(角度是否触发提示由 nav_stage 的 EMA 角 + 横向下限判定,guide 只报几何量)
   {
     std::vector<uint8_t> m(200 * 200, 2);
     for (int y = 124; y <= 199; ++y) {
@@ -362,7 +362,7 @@ static void test_guide_select() {
     }
     auto g = guide(m, {});
     CHECK(g.corridor_ok && g.line_ok);
-    CHECK(g.offset_prompt && !g.truncated);
+    CHECK(!g.truncated);
     CHECK(g.angle_deg > 45.f);
     CHECK(g.offset_norm > 0.2f);
   }
@@ -376,19 +376,20 @@ static void test_guide_select() {
     dets.push_back(mk_det(60, 120, 140, 199, 2.0f, 3));
     auto g = guide(m, dets);
     CHECK(g.corridor_ok && g.line_ok);
-    CHECK(g.offset_prompt && g.truncated && g.blocked);
+    CHECK(g.truncated && g.blocked);
     CHECK(near(g.offset_norm, 0.f));
     CHECK(near(g.target_x_norm, 0.5f));
     CHECK(near(g.target_y_norm, 0.5f, 3e-3f));
   }
 
-  // 区域太浅(最深行离锚点不足 min_reach_y):无目标可画 → 提示偏移,目标回锚点
+  // 区域太浅(最深行离锚点不足 min_reach_y):无目标可画 → truncated+无 picked_row,
+  // nav_stage 据此给出 Shallow 原因;目标回锚点
   {
     std::vector<uint8_t> m(200 * 200, 2);
     fill_rect(m, 200, 60, 190, 140, 199, 1);
     auto g = guide(m, {}, 1);  // 只有最近一行有效(放宽 k-of-n 便于构造)
     CHECK(g.corridor_ok && !g.line_ok);
-    CHECK(g.offset_prompt && g.truncated);
+    CHECK(g.truncated && g.picked_row < 0);
     CHECK(near(g.target_x_norm, 0.5f));
     CHECK(near(g.target_y_norm, 1.0f));
   }
@@ -417,6 +418,8 @@ static NavConfig base_cfg() {
   NavConfig c;
   c.event_min_interval_ms = 0;  // 单测默认关全局节流,单独用例覆盖
   c.straight_repeat_ms = 0;     // 单测默认关直行周期播报,单独用例覆盖
+  c.veer_prompt_blocked_ms = 0; // 单测默认强制偏移即时触发,双档计时单独用例覆盖
+  c.veer_prompt_angle_ms = 0;
   return c;
 }
 
@@ -427,7 +430,7 @@ static void test_decision_offset_prompt() {
   {
     NavDecision d(c);
     NavPerception p = perc(0, 0.01f);  // 死区(0.03)内,正常应直行
-    p.offset_prompt = true;
+    p.prompt_reason = PromptReason::Truncated;
     CHECK(d.update(p, &ev));
     CHECK(ev.state == NavState::VeerRight && ev.side == NavSide::Right);
     CHECK(ev.urgency == NavUrgency::Warn);
@@ -435,7 +438,7 @@ static void test_decision_offset_prompt() {
   {
     NavDecision d(c);
     NavPerception p = perc(0, -0.01f);
-    p.offset_prompt = true;
+    p.prompt_reason = PromptReason::Angle;
     CHECK(d.update(p, &ev));
     CHECK(ev.state == NavState::VeerLeft && ev.side == NavSide::Left);
   }
@@ -443,8 +446,62 @@ static void test_decision_offset_prompt() {
     // 区域正前方被截断(偏移方向不明):不强制,回到死区仲裁(由 STOP 兜底)
     NavDecision d(c);
     NavPerception p = perc(0, 0.f);
-    p.offset_prompt = true;
+    p.prompt_reason = PromptReason::Truncated;
     CHECK(!d.update(p, &ev));
+  }
+}
+
+// ── 双档强制偏移计时:Blocked 300ms 快档 / Angle 600ms 慢档;退出即时 ──
+static void test_decision_prompt_tiers() {
+  NavConfig c = base_cfg();
+  c.veer_prompt_blocked_ms = 300;
+  c.veer_prompt_angle_ms = 600;
+  NavEvent e;
+  // Angle 慢档:600ms 前不播,>=600ms 播 VeerRight(off 在死区内,只有强制路径能触发)
+  {
+    NavDecision d(c);
+    int64_t t = 0;
+    bool got = false;
+    for (int i = 0; i < 40 && !got; ++i, t += 33333) {
+      auto p = perc(t, 0.02f);
+      p.prompt_reason = PromptReason::Angle;
+      got = d.update(p, &e);
+      if (got) {
+        CHECK(t >= 600000);
+        CHECK(e.state == NavState::VeerRight && e.urgency == NavUrgency::Warn);
+      }
+    }
+    CHECK(got);
+  }
+  // Blocked 快档:>=300ms 即播(障碍截断安全相关,不等慢档)
+  {
+    NavDecision d(c);
+    int64_t t = 0;
+    bool got = false;
+    for (int i = 0; i < 40 && !got; ++i, t += 33333) {
+      auto p = perc(t, 0.01f);
+      p.prompt_reason = PromptReason::Blocked;
+      got = d.update(p, &e);
+      if (got) {
+        CHECK(t >= 300000 && t < 600000);
+        CHECK(e.state == NavState::VeerRight);
+      }
+    }
+    CHECK(got);
+  }
+  // 退出即时:reason 消失马上交回正常仲裁(死区内小偏移 -> 直行)
+  {
+    NavDecision d(c);
+    int64_t t = 0;
+    for (int i = 0; i < 30; ++i, t += 33333) {
+      auto p = perc(t, 0.02f);
+      p.prompt_reason = PromptReason::Angle;
+      d.update(p, &e);
+    }
+    CHECK(d.state() == NavState::VeerRight);
+    bool back = false;
+    for (int i = 0; i < 5 && !back; ++i, t += 33333) back = d.update(perc(t, 0.001f), &e);
+    CHECK(back && e.state == NavState::Straight);
   }
 }
 
@@ -967,37 +1024,63 @@ static void test_flow_lk() {
   CHECK(!flat.compute(a.data(), w, h, w).ok);
 }
 
-// ── 20) 偏移稳定器:光流外推 / 单次跳变抑制 / 连续跳变接受 / 抖动收敛 ──
-static void test_offset_stab() {
-  OffsetStab s;
-  s.configure(0.06f, 0.6f);
-  s.on_seg(0.10f);
-  CHECK(near(s.offset(), 0.10f));
-  for (int i = 0; i < 5; ++i) s.on_frame(true, 0.01f);
-  CHECK(near(s.offset(), 0.15f));
-  s.on_seg(0.15f);
-  CHECK(near(s.offset(), 0.15f));
+// ── 20) 浅目标角度放大与横向下限:头动误报的几何复现与闸门 ──
+static void test_angle_floor() {
+  // 16:9(1920x1080),锚点(0.5,1.0)。角度超限 ⇔ |off| > reach·H/W:
+  // 最浅前视 reach≈0.111 时 45° 只需 |off|>6.25% 幅宽——小于直行死区 10%,
+  // 旧逻辑会绕过死区强制播偏移(头动误报的精确复现点)
+  const float ty = 1.0f - 0.111f;
+  const float ang = nav_angle_deg(0.5f + 0.065f, ty, 0.5f, 1.0f, 1920, 1080);
+  CHECK(ang > 45.f);
+  GuideResult g;
+  g.line_ok = true;  // 廊道连通且无障碍
+  // 横向下限 0.10(与死区同量级):6.5% < 10% → 不当证据,不强制偏移
+  CHECK(nav_prompt_classify(g, ang, 0.065f, 45.f, 0.10f) == PromptReason::None);
+  // 真实急弯:深目标+大横向(off 0.20,reach 0.30 → ang≈59°)→ Angle 照常
+  const float ang2 = nav_angle_deg(0.70f, 0.70f, 0.5f, 1.0f, 1920, 1080);
+  CHECK(ang2 > 45.f);
+  CHECK(nav_prompt_classify(g, ang2, 0.20f, 45.f, 0.10f) == PromptReason::Angle);
+  // 截断路径分级:障碍/出域/浅区域不受横向下限约束
+  GuideResult tb = g;
+  tb.truncated = true;
+  tb.blocked = true;
+  CHECK(nav_prompt_classify(tb, 0.f, 0.f, 45.f, 0.10f) == PromptReason::Blocked);
+  GuideResult tt = g;
+  tt.truncated = true;
+  CHECK(nav_prompt_classify(tt, 0.f, 0.f, 45.f, 0.10f) == PromptReason::Truncated);
+  GuideResult sh;  // line_ok=false + truncated = 区域过浅
+  sh.truncated = true;
+  CHECK(nav_prompt_classify(sh, 0.f, 0.f, 45.f, 0.10f) == PromptReason::Shallow);
+  // 角度公式本身:深目标同一横向偏差角度显著变小(放大效应随深度衰减)
+  CHECK(nav_angle_deg(0.565f, 0.5f, 0.5f, 1.0f, 1920, 1080) < 20.f);
+}
 
-  s.on_seg(-0.20f);
-  CHECK(s.offset() > 0.0f);
-  s.on_seg(-0.20f);
-  CHECK(near(s.offset(), -0.20f));
+// ── 20b) 目标点 EMA(唯一平滑源):单帧尖峰只吸收 α,持续变化才收敛 ──
+static void test_smoother_spike() {
+  NavTargetSmoother s;
+  GuideResult c0;  // 直走廊:目标居中
+  c0.line_ok = true;
+  c0.target_x_norm = 0.5f;
+  c0.target_y_norm = 0.6f;
+  s.update(c0, 0.25f);
+  CHECK(s.init && near(s.offset(0.5f), 0.f));
 
-  OffsetStab f;
-  f.configure(0.06f, 0.6f);
-  f.on_seg(0.10f);
-  f.on_frame(false, 0.05f);
-  CHECK(near(f.offset(), 0.10f));
+  GuideResult spike = c0;  // 单帧头动:目标突跳到侧向(off 0.30)
+  spike.target_x_norm = 0.8f;
+  s.update(spike, 0.25f);
+  CHECK(near(s.offset(0.5f), 0.075f));  // 只吸收 25%:够不到 0.10 横向下限
+  CHECK(nav_prompt_classify(spike, s.angle_deg(0.5f, 1.0f, 1920, 1080), s.offset(0.5f), 45.f,
+                            0.10f) == PromptReason::None);
 
-  OffsetStab j;
-  j.configure(0.06f, 0.6f);
-  j.on_seg(0.f);
-  float max_out = 0.f;
-  for (int i = 0; i < 40; ++i) {
-    j.on_seg((i & 1) ? 0.02f : -0.02f);
-    if (i >= 10) max_out = std::max(max_out, std::fabs(j.offset()));
-  }
-  CHECK(max_out < 0.012f);
+  // 丢失/闪变帧不调 update:保持不重置
+  CHECK(s.init && near(s.offset(0.5f), 0.075f));
+
+  // 持续同向:收敛到真实目标,Angle 照常成为证据(真实偏离不被永久压制)
+  for (int i = 0; i < 20; ++i) s.update(spike, 0.25f);
+  CHECK(near(s.offset(0.5f), 0.30f, 1e-3f));
+  const float ang = s.angle_deg(0.5f, 1.0f, 1920, 1080);
+  CHECK(ang > 45.f);
+  CHECK(nav_prompt_classify(spike, ang, s.offset(0.5f), 45.f, 0.10f) == PromptReason::Angle);
 }
 
 // ── 21) 导航几何元素:隐藏不画 / 参考点颜色分级(直行绿/强偏橙红/轻偏琥珀/停止红) /
@@ -1113,6 +1196,7 @@ int main() {
   test_guide_select();
   test_decision_levels();
   test_decision_offset_prompt();
+  test_decision_prompt_tiers();
   test_decision_lost_hysteresis();
   test_decision_stop();
   test_decision_stop_block();
@@ -1128,7 +1212,8 @@ int main() {
   test_fuse_other_region();
   test_fuse_stop_integration();
   test_flow_lk();
-  test_offset_stab();
+  test_angle_floor();
+  test_smoother_spike();
   test_nav_indicator();
   std::puts("test_nav OK");
   return 0;

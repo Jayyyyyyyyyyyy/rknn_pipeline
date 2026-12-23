@@ -16,6 +16,7 @@
 #include "../dispatcher/dispatcher.h"
 #include "../models/models.h"
 #include "../monitor/monitor.h"
+#include "../nav/flow_lk.h"  // 光流诊断线程(不参与 nav 决策;调参结束后随诊断一起删除)
 #include "../nav/nav_stage.h"
 #include "../sink/rga_sink.h"
 #include "../source/mpp_decoder.h"
@@ -98,7 +99,6 @@ class Pipeline {
   void track_loop();
   void sink_loop();
   void flow_loop();
-  FlowMotion latest_flow(long seq);
 
   // 光流任务:解码线程推帧,光流线程算完自己释放引用
   struct FlowJob {
@@ -136,13 +136,12 @@ class Pipeline {
   RgaSink rga_sink_;
   AlertPlayer alert_;
   NavStage nav_;
-  LkFlow flow_;  // M3 光流稳像(flow 线程独占)
+  // 光流诊断(仅 RKNN_FLOW_DEBUG):结果只打 [flw] 日志,不参与 nav 决策;
+  // 调参期结束后连同 flow_lk.h/线程/队列整体删除(见任务清单延后项)
+  bool flow_diag_ = false;
+  LkFlow flow_;  // flow 诊断线程独占
   BoundedQueue<FlowJob> q_flow_{1, BoundedQueue<FlowJob>::DROP_OLDEST};  // 满则丢最旧,不阻塞解码
   std::thread flow_th_;
-  std::mutex flow_mu_;
-  std::condition_variable flow_cv_;
-  FlowMotion flow_result_;
-  long flow_seq_ = -1;
   std::thread decode_th_;
   std::thread track_th_;
   std::thread sink_th_;

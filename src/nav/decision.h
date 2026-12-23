@@ -2,8 +2,8 @@
 // 决策状态机:NavPerception -> NavEvent。
 // 语义移植自 yolo_deploy/nav (v4) 并经 x86 单测锁定:
 //   - 时间基滞回(进入快/退出慢,与帧率、every_n 无关)
-//   - EMA 偏移 + 双阈值(死区/强偏,帧宽归一化)
-//   - 仲裁 LOST > STOP > VEER/STRAIGHT
+//   - 双阈值(死区/强偏,帧宽归一化):offset 已在源头唯一平滑(目标点 EMA),此处无二次 EMA
+//   - 仲裁 LOST > STOP > VEER/STRAIGHT;强制偏移按 prompt_reason 双档计时
 //   - 事件去重 + STOP/直行周期重播 + 全局最小间隔(CRITICAL 豁免)
 //   - 感知连续无效 -> 一次 SENSOR_WARN
 // 与旧实现的差异:STOP 距离改用深度米制(旧版是 bbox 底边 y 比例)。
@@ -96,26 +96,16 @@ class NavDecision {
     else
       stop = near_streak_ && p.t_us - near_t0_ >= ms_to_us(cfg_.stop_enter_ms);
 
-    // ── 偏移 EMA(丢失时保持旧值,避免被脏数据污染)──
-    if (p.corridor_found) {
-      if (!ema_init_) {
-        ema_offset_ = p.offset_norm;
-        ema_init_ = true;
-      } else {
-        ema_offset_ = cfg_.ema_alpha * p.offset_norm + (1.f - cfg_.ema_alpha) * ema_offset_;
-      }
-    }
-
     // ── 状态仲裁 ──
-    // 提示偏移方向:优先用 EMA 偏移,过小时退回原始偏移;方向不明(区域正前方被截断)
-    // 时不强制,交回死区仲裁,由障碍融合的 STOP 兜底
-    float prompt_dir = p.prompt_offset;  // 区域(最深目标)所在侧最稳,退化点方向噪声大
-    if (std::fabs(prompt_dir) < kPromptDirMin) prompt_dir = ema_offset_;
-    if (std::fabs(prompt_dir) < kPromptDirMin) prompt_dir = p.offset_norm;
-    // 强制偏移滞回:offset_prompt(廊道截断/角度超限)是逐帧瞬时值,走路摇晃/掩码闪变
-    // 会单帧触发并绕过死区直接播偏移。持续 ≥ veer_prompt_enter_ms 才算真截断;
-    // 退出即时(截断消失马上交回正常仲裁,安全优先)
-    if (p.offset_prompt) {
+    // offset 输入已在源头平滑(nav_stage 目标点 EMA 唯一平滑源),此处不再二次 EMA。
+    // 强制偏移方向 = EMA 目标派生偏移(单一来源);方向不明(|off| 过小)时不强制,
+    // 交回死区仲裁,由障碍融合的 STOP 兜底
+    const float off = p.offset_norm;
+    const float prompt_dir = off;
+    // 强制偏移双档计时:prompt_reason 是逐帧瞬时值,走路摇晃/掩码闪变会单帧触发
+    // 并绕过死区直接播偏移。Blocked(障碍截断)安全相关走快档;角度/截断/过浅是
+    // 头动误报主要来源,走慢档要求更长持续证据;退出即时(消失马上交回正常仲裁)
+    if (p.prompt_reason != PromptReason::None) {
       if (!prompt_streak_) {
         prompt_streak_ = true;
         prompt_t0_ = p.t_us;
@@ -123,8 +113,10 @@ class NavDecision {
     } else {
       prompt_streak_ = false;
     }
-    const bool prompt_held =
-        prompt_streak_ && p.t_us - prompt_t0_ >= ms_to_us(cfg_.veer_prompt_enter_ms);
+    const int prompt_ms = p.prompt_reason == PromptReason::Blocked
+                              ? cfg_.veer_prompt_blocked_ms
+                              : cfg_.veer_prompt_angle_ms;
+    const bool prompt_held = prompt_streak_ && p.t_us - prompt_t0_ >= ms_to_us(prompt_ms);
     const bool force_veer = prompt_held && std::fabs(prompt_dir) >= kPromptDirMin;
     NavState new_state;
     NavSide new_side = NavSide::None;
@@ -147,16 +139,16 @@ class NavDecision {
       new_state = prompt_dir < 0 ? NavState::VeerLeft : NavState::VeerRight;
       new_side = prompt_dir < 0 ? NavSide::Left : NavSide::Right;
       urg = NavUrgency::Warn;
-    } else if (std::fabs(ema_offset_) < veer_threshold(prev_state)) {
+    } else if (std::fabs(off) < veer_threshold(prev_state)) {
       new_state = NavState::Straight;
-    } else if (ema_offset_ < 0) {
+    } else if (off < 0) {
       new_state = NavState::VeerLeft;
       new_side = NavSide::Left;
-      urg = std::fabs(ema_offset_) > cfg_.strong ? NavUrgency::Warn : NavUrgency::Info;
+      urg = std::fabs(off) > cfg_.strong ? NavUrgency::Warn : NavUrgency::Info;
     } else {
       new_state = NavState::VeerRight;
       new_side = NavSide::Right;
-      urg = std::fabs(ema_offset_) > cfg_.strong ? NavUrgency::Warn : NavUrgency::Info;
+      urg = std::fabs(off) > cfg_.strong ? NavUrgency::Warn : NavUrgency::Info;
     }
     state_ = new_state;
 
@@ -201,7 +193,7 @@ class NavDecision {
     ev->state = new_state;
     ev->side = new_side;
     ev->urgency = urg;
-    ev->offset_norm = ema_offset_;
+    ev->offset_norm = off;
     ev->dist_m = dist;
     ev->cls = cls;
     ev->t_us = p.t_us;
@@ -210,8 +202,10 @@ class NavDecision {
   }
 
   NavState state() const { return state_; }
-  float ema_offset() const { return ema_init_ ? ema_offset_ : 0.f; }
-  bool has_offset() const { return ema_init_; }
+  // 强制偏移 streak 已持续时间(ms):日志/info 条诊断用
+  int64_t prompt_streak_ms(int64_t now_us) const {
+    return prompt_streak_ && now_us >= prompt_t0_ ? (now_us - prompt_t0_) / 1000 : 0;
+  }
 
  private:
   static int64_t ms_to_us(int ms) { return (int64_t)ms * 1000; }
@@ -255,7 +249,7 @@ class NavDecision {
   int64_t lost_t0_ = 0;
   bool found_streak_ = false;
   int64_t found_t0_ = 0;
-  bool prompt_streak_ = false;  // 强制偏移(offset_prompt)连续成立计时
+  bool prompt_streak_ = false;  // 强制偏移(prompt_reason≠None)连续成立计时
   int64_t prompt_t0_ = 0;
   bool near_streak_ = false;
   int64_t near_t0_ = 0;
@@ -264,9 +258,6 @@ class NavDecision {
   int64_t last_near_us_ = 0;   // 最近一次有效近距读数时刻
   NavObstacle last_near_ob_;   // 该读数的障碍快照(hold 窗内播报/重播用)
   bool has_last_near_ = false;
-
-  float ema_offset_ = 0.f;
-  bool ema_init_ = false;
 
   int64_t last_emit_us_ = 0;
   int64_t last_stop_emit_us_ = 0;

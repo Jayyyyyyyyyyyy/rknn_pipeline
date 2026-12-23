@@ -5,6 +5,24 @@ MP4 或 UVC 摄像头 → MPP 硬解(NV12 dma-buf)→ FrameDispatcher → RGA le
 
 ## 版本
 
+- **v2.8.0** — nav 收敛重构 + 头动误报修复(不留新旧开关,旧路径直接删除):
+  ① **平滑收敛单点**——删掉三层叠加的目标点 EMA(原仅显示用)/OffsetStab 光流外推/
+  decision 标量 EMA,改为目标点向量 EMA 统一派生判定量(`target_ema.h`:角度/偏移/
+  强制偏移原因;丢失期保持不重置),决策与 overlay 画的是同一条线;
+  ② **头动误报修复**——旧角度判定用逐帧原始值 atan2(dx·W,dy·H),最浅前视
+  (reach=10% 画高)时 |off|>5.6% 幅宽即超 45° 并绕过 10% 死区强制播偏移
+  (转头/歪头误报的几何根源);现角度由 EMA 目标计算,并加横向下限
+  `angle_min_offset`(=0.10,与死区同量级:低于死区的"角度证据"不信任);
+  ③ **强制偏移双档计时**——`prompt_reason`(Angle/Truncated/Blocked/Shallow)取代
+  布尔 offset_prompt:Blocked(撞 det 障碍)快档 `veer_prompt_blocked_ms: 300`,
+  其余慢档 `veer_prompt_angle_ms: 600`(旧键 veer_prompt_enter_ms 删除);退出即时;
+  ④ **大幅删减**——`line.enable` 退化模式、`offset_stab.h`、`nav.stab` 配置段、
+  nav↔光流决策耦合(FlowMotion 参数/latest_flow)全部删除;光流降级为纯诊断线程
+  (RKNN_FLOW_DEBUG 开启,逐帧 `[flw] seq/dx/dy/inlier/pts` 日志按 seq 与 [nvs]
+  离线对齐做头动归因;调参期结束后整体删除);
+  ⑤ **日志/测试**——[nvl] 增 seg_age/raw_ang/ema_ang/prompt_ms/reason,[nvs] 增
+  reason;test_nav 删稳像与旧语义用例,新增浅目标角度放大复现/EMA 尖峰吸收/
+  双档计时/原因分级等用例,全绿。
 - **v2.7.9** — 截断判定容忍小占比失败行:连线连通判定由"每个采样行都必须落在锁定区域内"
   改为失败行占比容忍 `nav.line.fail_tol`(默认 0.15,`LineCfg::fail_tol` →
   `NavLineParams::fail_ratio_tol`):校验点中失败行 ≤15%(掩码边缘毛刺/1~2 行小缺口等
@@ -237,12 +255,18 @@ Post 阶段转成 uint16 厘米图(0 = 无效)并带上该模型的 letterbox。
 不外推、不依赖固定目标行)。廊道校验:锚点→T 的**连线中心**逐行落在锁定区域内(半圆内的行
 不要求;失败行占比 ≤ `fail_tol`(默认 15%)当掩码边缘噪声忽略、不算截断,超过才算)且不与
 任何 det 框相交(校验用擦除 det 框后的类别图——seg 会把车辆大侧面误判为可行类);窄行
-放不下带宽不算截断,band_half 只用于目标行处画带。廊道在域内且 |方向角| ≤ `max_angle_deg` →
-**保持执行**(按偏移双阈值正常判直行/偏移);角度超限或廊道被截断 → **提示偏移**
-(决策层绕过死区强制播报偏移,方向取目标所在侧)。目标固定为区域最深点、不做可达退化:
-截断的廊道照实画出来,**提示判定的廊道和画面画的是同一条**。视觉目标点过
-`ema_alpha` EMA 平滑,画面上半透明灰线标出 A→T 连线 + ±band_half 廊道边线,底部中心画出
-锚点半圆。偏移量(帧宽归一化)过 EMA 后双阈值判直行/偏移;走廊丢失、近距阻挡、感知无效
+放不下带宽不算截断,band_half 只用于目标行处画带。廊道在域内且 |EMA 方向角| ≤ `max_angle_deg` →
+**保持执行**(按偏移双阈值正常判直行/偏移);角度超限(还须 |offset| ≥
+`angle_min_offset` 横向下限——16:9 下最浅前视时 45° 仅需 5.6% 幅宽,低于死区的
+"角度证据"是头动误报主源)或廊道被截断 → **提示偏移**
+(决策层绕过死区强制播报偏移,方向取目标所在侧;Blocked 撞障碍走快档
+`veer_prompt_blocked_ms`,角度/截断/过浅走慢档 `veer_prompt_angle_ms`,退出即时)。
+目标固定为区域最深点、不做可达退化:
+截断的廊道照实画出来,**提示判定的廊道和画面画的是同一条**。目标点过
+`ema_alpha` EMA(**全链路唯一平滑源**:角度/偏移/提示/显示都由它派生,丢失期保持
+不重置),画面上半透明灰线标出 A→T 连线 + ±band_half 廊道边线,底部中心画出
+锚点半圆。偏移量(帧宽归一化)= EMA 目标 x − 锚点 x,直接双阈值判直行/偏移
+(决策无二次 EMA);走廊丢失、近距阻挡、感知无效
 都走时间基滞回(进入快/退出慢,与帧率无关)。事件(中文)打到 stdout:正常时按
 `straight_repeat_ms` 周期播报
 "保持直行"(首个有效直行帧立即播),道路不居中播"向左前方偏移"/"向右前方偏移"。
@@ -261,20 +285,19 @@ M2 障碍融合(`obstacle.h`,用未擦除的原始类别图——障碍占住的
 其余侧向障碍只走偏移播报(绕行),不停止。深度模型 ~4fps,`stop_hold_ms` 宽限窗内
 短暂的远读不清零 STOP 进入计时、不启动退出计时,避免 3m 级障碍因读数抖动漏报。
 
-M3 光流稳像(`flow_lk.h` + `offset_stab.h`):decode 线程每帧对源帧 Y 平面
-(1/`scale` 下采样)→ 3 层金字塔 → 网格角点 LK,取全局位移中值 + 内点率
-(局部运动/跟踪失败点被一致性过滤)。seg 结果按 `every_n` 稀疏更新,间隙帧用该位移
-外推走廊偏移(决策输入从阶梯变连续);新 seg 结果与预测偏差 ≤ `jump` 时按 `accept`
-增益融合,单次大偏差只小步修正(掩码闪变),连续两次大偏差视为真实变化直接接受。
-光流失效(内点率不足/位移超限)时自动退回原始偏移,不影响决策。
+光流诊断(`flow_lk.h`,v2.8.0 起不参与决策):flow 线程每帧对源帧 Y 平面
+(1/4 下采样)→ 3 层金字塔 → 网格角点 LK,取全局位移中值 + 内点率
+(局部运动/跟踪失败点被一致性过滤)。`RKNN_FLOW_DEBUG=1` 时逐帧打
+`[flw] seq/dx/dy/inlier/pts/ok`,离线按 seq 与 `[nvs]`/`[nvl]` 对齐做头动误报
+归因;每秒另有 `[flow]` 耗时统计。调参期结束后连同线程/队列整体删除(已列待办)。
 
-底部方向指示器(`src/sink/nav_indicator.h`,与横幅同帧画进 RGA overlay 层):
-面板居中贴底,大头针箭头按 EMA 偏移倾斜(±32°)= "下一步往哪走";颜色分级
-绿(直行)/ 琥珀(轻偏)/ 橙红(强偏,|offset|>strong)/ 红(停止,暂停图标)。
-下缘刻度带:绿段 = 直行死区,白线 = 满量程 ±15% 帧宽,游标 = 当前偏移
-(死区内贴中心)。跟随箭头方向微调即可回到走廊中心的安全路线。
-画面上另标出引导参考点:连线模式 = 目标点 + 目标行带宽区间,退化模式 = 锚点行中点 +
-走廊区间(原始值,未过稳像/EMA),可一眼核对引导选的是哪条线、带有多宽。
+导航几何元素(`src/sink/nav_indicator.h`,与横幅同帧画进 RGA overlay 层;
+旧"底部方向指示器"面板已于 v2.7.8 移除,v2.8.0 起退化模式绘制一并删除):
+A→T 连线 + ±band_half 廊道边线(半透明灰)、目标行带宽区间 + 中点靶标
+(颜色分级 绿=直行 / 琥珀=轻偏 / 橙红=强偏(|offset|>strong)/ 红=停止)、
+底部中心锚点半圆。状态/触发条件/触发数值见画面左上角信息条
+(`RgaSink::set_nav_info`:强制偏移附原因(截断/撞障碍/区域过浅/超角)与
+ang/off 数值,第二行源帧号,与 [nvs] 日志对齐)。
 
 ```yaml
 nav:
@@ -284,35 +307,35 @@ nav:
   rows: {top: 0.50, bottom: 1.00}     # 采样行带(眼镜相机前视,近场从画面中部起)
   corridor_check: {rows: 3, min: 2}   # k-of-n 走廊存在判定
   line:                   # 固定锚点+区域锁定:锚点=底部中心固定小半圆,锁定与它相交的可行连通域
-    enable: true
     anchor_cx: 0.50       # 锚点半圆圆心 x(原图归一化,固定不动)
     anchor_radius: 0.05   # 锚点半圆半径(帧宽归一化,固定不动)
-    max_angle_deg: 45     # 目标连线方向角上限,超过提示偏移
+    max_angle_deg: 45     # EMA 目标方向角上限,超过提示偏移
     band_half: 0.03       # 带状单侧半宽(帧宽归一化;窄行收敛为段宽 30%)
     stride_rows: 2        # 连线校验的 mask 行采样步长
     min_reach_y: 0.10     # 目标点最小前视深度(锚点 y 差,原图归一化;更近不选)
-    ema_alpha: 0.5        # 视觉目标点 EMA(帧间平滑连线,0=关闭)
+    ema_alpha: 0.5        # 目标点 EMA = 全链路唯一平滑源(角度/偏移/提示都由它派生)
     fail_tol: 0.15        # 连通失败行占比容忍(<= 此值当掩码噪声忽略,0=每行必检)
-  offset: {deadband: 0.03, strong: 0.05, ema: 0.35}  # 直行死区 3% 帧宽,>5% 强偏
+    angle_min_offset: 0.10 # 角度路径横向下限:低于死区的"角度证据"是头动误报主源,不信任
+  offset: {deadband: 0.03, strong: 0.05}  # 直行死区 3% 帧宽,>5% 强偏(决策无二次 EMA)
   hysteresis: {lost_enter_ms: 500, lost_exit_ms: 300, stop_enter_ms: 200, stop_exit_ms: 600,
-               stop_hold_ms: 400}   # stop_hold_ms:深度抖动宽限窗
+               stop_hold_ms: 400,   # stop_hold_ms:深度抖动宽限窗
+               veer_prompt_blocked_ms: 300, veer_prompt_angle_ms: 600}  # 强制偏移双档计时
   announce: {min_interval_ms: 1800, stop_repeat_ms: 3000, straight_repeat_ms: 4000, invalid_warn_ms: 2000}
   stop_dist_m: 4.0          # 近距障碍(<= 此距离)才参与 STOP 判定
   stop_block: 0.5           # 占道比 >= 此值的宽障碍也算挡路
   obstacle_side_thresh: 0.08  # |障碍中心-走廊中心| <= 帧宽*此值 -> 正前方
   max_result_age_ms: 1000   # seg 结果超过此时长未更新 -> 感知无效
-  stab: {enable: true, scale: 4, levels: 3, inlier_min: 0.40, max_disp_norm: 0.25,
-         jump: 0.06, accept: 0.6}   # M3 LK 光流稳像
 ```
 
-绕行路线建议(避开挡路侧的方向指引)在后续里程碑。调试:`RKNN_FLOW_DEBUG=1`
-每秒输出一行光流统计(dx/dy/inlier/pts/耗时);`RKNN_NAV_DEBUG=1` 逐帧输出
-`[nvd]`(走廊)/`[nvl]`(连线)/`[nvo]`(障碍)/`[nvs]`(播报事件)。
+绕行路线建议(避开挡路侧的方向指引)在后续里程碑。调试:`RKNN_NAV_DEBUG=1`
+逐帧输出 `[nvd]`(区域/seg 年龄)/`[nvl]`(连线:raw_ang/ema_ang/off/reason/
+prompt_ms)/`[nvo]`(障碍)/`[nvs]`(播报事件+reason);`RKNN_FLOW_DEBUG=1`
+开启光流诊断线程(逐帧 `[flw]` + 每秒 `[flow]` 耗时统计)。
 
 单测:`test_nav`(走廊扫描中心/letterbox/k-of-n/连通域吸附/中线点列、det 框擦除、锚点区域锁定、
-连线校验与区域最深点引导(角度超限/廊道截断提示偏移/小占比失败行容忍)、障碍融合侧向+占道比、转向分级、丢失/停止滞回、stop_block 占道比 STOP、
-stop_hold 深度抖动、感知告警、防抖、播报节流、光流平移恢复/无效判定、
-偏移外推/跳变抑制/抖动收敛、指示器绘制与颜色分级)。
+连线校验与区域最深点引导(角度/截断几何量)、障碍融合侧向+占道比、转向分级、丢失/停止滞回、stop_block 占道比 STOP、
+stop_hold 深度抖动、感知告警、防抖、播报节流、强制偏移双档计时(blocked 快/angle 慢)、
+浅目标角度放大与横向下限、目标点 EMA 尖峰吸收、光流平移恢复/无效判定、指示器绘制与颜色分级)。
 
 ### 提示音(耳机口)
 

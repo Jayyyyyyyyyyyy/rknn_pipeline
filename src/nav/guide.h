@@ -45,15 +45,25 @@ inline const uint8_t* nav_erase_det_boxes(const PathMaskView& v, const std::vect
   return buf->data();
 }
 
+// 目标方向角(度,右正):归一化坐标 → 原图像素空间 atan2(dx,dy)。
+// 注意 dy 用画高、dx 用画宽:浅目标(dy 小)会放大同一横向偏差的角度,
+// 决策侧配套 angle_min_offset 横向下限(见 nav_stage.h)。判定与显示共用。
+inline float nav_angle_deg(float tx_norm, float ty_norm, float ax_norm, float ay_norm,
+                           int src_w, int src_h) {
+  const float dy_px = (ay_norm - ty_norm) * (float)src_h;
+  const float dx_px = (tx_norm - ax_norm) * (float)src_w;
+  if (dy_px <= 0.f) return dx_px > 0.f ? 90.f : (dx_px < 0.f ? -90.f : 0.f);
+  return std::atan2(dx_px, dy_px) * 180.0f / 3.1415926536f;
+}
+
 struct NavLineParams {
   float band_half = 0.03f;    // 目标行处带宽半宽(帧宽归一化,仅用于 overlay 画带)
   int stride_rows = 2;        // 连线校验的 mask 行采样步长
   float min_reach_y = 0.10f;  // 目标点距锚点行最小前视深度(原图归一化 y 差;更近不选)
-  float max_angle_deg = 45.f; // 目标连线方向角上限,超过提示偏移
   int anchor_skip_px = 0;     // 锚点半圆半径(mask 像素):半圆内的行不要求落在锁定区域内
   float fail_ratio_tol = 0.15f;  // 连通判定的失败行占比容忍:掩码边缘噪声/小缺口只断
                                  // 零星几行(<tol)不算截断;真障碍/真断路连续断大片
-                                 // 远超 tol。0 = 旧行为(每行都必须落在线内)
+                                 // 远超 tol。0 = 每行都必须落在线内
 };
 
 struct NavLineResult {
@@ -79,9 +89,7 @@ inline NavLineResult nav_line_check(const PathMaskView& v, const std::vector<Det
   const PathMaskBounds b = nav_mask_bounds(v);
   if (!b.ok()) return out;
 
-  const float dy_px = (ay_norm - ty_norm) * (float)b.src_h;
-  const float dx_px = (tx_norm - ax_norm) * (float)b.src_w;
-  out.angle_deg = std::atan2(dx_px, dy_px) * 180.0f / 3.1415926536f;
+  out.angle_deg = nav_angle_deg(tx_norm, ty_norm, ax_norm, ay_norm, b.src_w, b.src_h);
 
   const uint8_t cls = (uint8_t)std::clamp(path_class, 0, 255);
   const float sx = b.sx, sy = b.sy;
@@ -167,17 +175,17 @@ inline NavLineResult nav_line_check(const PathMaskView& v, const std::vector<Det
   return out;
 }
 
-// 引导结果:offset_norm = 目标 x - 锚点中心 x(帧宽归一化,右正)
+// 引导结果:offset_norm = 目标 x - 锚点中心 x(帧宽归一化,右正)。
+// 只输出逐帧原始几何量;EMA 平滑、角度判定与强制偏移原因分级在 nav_stage.h
+// (单一平滑源架构:判定与显示共用 EMA 目标派生量)。
 struct GuideResult {
   bool corridor_ok = false;   // 锁定区域存在(锚点半圆与可行域有交集)
   bool line_ok = false;       // 有目标廊道可画(截断也照实画,提示与画面一致)
-  bool offset_prompt = false; // 需要提示偏移:角度超限或廊道被截断
-  bool truncated = false;     // 廊道被截断(离开锁定区域或撞障碍)
+  bool truncated = false;     // 廊道被截断(离开锁定区域或撞障碍)或区域过浅
   bool blocked = false;       // 截断由 det 障碍造成
   int picked_row = -1;        // 目标行下标(-1=区域太浅,无目标)
-  float angle_deg = 0.f;      // 目标连线方向角(右正,偏离直行方向)
+  float angle_deg = 0.f;      // 逐帧原始方向角(右正;决策用 nav_stage 的 EMA 角)
   float offset_norm = 0.f;
-  float prompt_offset = 0.f;  // 提示偏移方向量 = 目标 x - 锚点 x
   float target_x_norm = 0.f, target_y_norm = 0.f;  // 引导目标点(可行区内)
   float lo_norm = 0.f, hi_norm = 0.f;              // 目标行处带宽/走廊区间
 };
@@ -198,7 +206,6 @@ inline GuideResult nav_guide_select(const PathMaskView& v_region, const std::vec
   if (ay - c.row_y[deep] < p.min_reach_y) {
     // 区域太浅,没有可用前视目标
     out.truncated = true;
-    out.offset_prompt = true;
     out.target_x_norm = ax;
     out.target_y_norm = ay;
     return out;
@@ -210,17 +217,13 @@ inline GuideResult nav_guide_select(const PathMaskView& v_region, const std::vec
   out.line_ok = true;
   out.angle_deg = rd.angle_deg;
   out.offset_norm = c.row_cx[deep] - ax;
-  out.prompt_offset = out.offset_norm;
   out.target_x_norm = c.row_cx[deep];
   out.target_y_norm = c.row_y[deep];
   out.lo_norm = rd.band_lo;
   out.hi_norm = rd.band_hi;
-  if (rd.ok) {
-    out.offset_prompt = std::fabs(rd.angle_deg) > p.max_angle_deg;  // 角度超限 → 提示偏移
-  } else {
-    out.truncated = true;  // 廊道被截断(离开锁定区域或撞障碍)→ 提示偏移
+  if (!rd.ok) {
+    out.truncated = true;  // 廊道被截断(离开锁定区域或撞障碍)
     out.blocked = !rd.obstacle_free;
-    out.offset_prompt = true;
   }
   return out;
 }
