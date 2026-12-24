@@ -9,18 +9,23 @@
 // pipeline 回退到 CPU overlay 路径。
 // 覆盖层说明:BGRA(a=0 透明),检测框按类别着色(不写字),pose 骨架+关键点,
 // 分割 mask 按调色板展开(a≈43%,浅色半透),由 RGA 双线性放大到原分辨率。
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "../utils/logging.h"
 #include "../core/types.h"
+#include "../core/thread_pool.h"
 #include "../aggregator/aggregator.h"
 #include "../source/mpp_decoder.h"
 #include "rgba_draw.h"
@@ -52,9 +57,11 @@ class RgaSink {
     out_handle_ = importbuffer_fd(out_.fd(), (int)out_.size());
     if (out_handle_ == 0) { if (err) *err = "importbuffer(out) 失败"; return false; }
     const size_t nbytes = (size_t)ws_ * hs_ * 3 / 2;
-    if (!nv12_out_.alloc(nbytes, err)) return false;
-    nv12_handle_ = importbuffer_fd(nv12_out_.fd(), (int)nbytes);
-    if (nv12_handle_ == 0) { if (err) *err = "importbuffer(nv12 out) 失败"; return false; }
+    for (int i = 0; i < 2; ++i) {  // 双缓冲:编码线程异步消费,不挡 sink 合成下一帧
+      if (!nv12_buf_[i].alloc(nbytes, err)) return false;
+      nv12_handle_[i] = importbuffer_fd(nv12_buf_[i].fd(), (int)nbytes);
+      if (nv12_handle_[i] == 0) { if (err) *err = "importbuffer(nv12 out) 失败"; return false; }
+    }
     // seg 小图放大后的全尺寸 BGRA 层(RGA 写,RGA 读,CPU 不碰)
     if (!seg_full_.alloc((size_t)w_ * h_ * 4, err)) return false;
     seg_full_handle_ = importbuffer_fd(seg_full_.fd(), (int)seg_full_.size());
@@ -64,16 +71,10 @@ class RgaSink {
     // pad 行(Y 1080..1087 / UV 540..543)若为零 → Y=0+UV=0 渲染成绿色。
     // write() 每帧用最后一行真实像素边缘复制填 pad(CPU 写,sync 后设备读)。
 
-    // 链路自检:cvt + 空层 blend 各来一次;顺便 dump 两张原始帧供色彩对拍
+    // 链路自检:cvt + 空层 blend 各来一次
     rga_buffer_handle_t hs = src_handle(f.raw());
     if (hs == 0) { if (err) *err = "importbuffer(src) 失败"; return false; }
     if (!cvt_bgra(hs, f.raw())) { if (err) *err = "imcvtcolor 自检失败"; return false; }
-    {
-      out_.sync(true);
-      FILE* dbg = fopen("/tmp/cvt_only_bgra.raw", "wb");
-      if (dbg) { fwrite(out_.va(), (size_t)w_ * h_ * 4, 1, dbg); fclose(dbg); }
-      out_.sync(false);
-    }
     {
       rga_buffer_t ovb = wrap_ov();
       rga_buffer_t zero; memset(&zero, 0, sizeof(zero));
@@ -82,12 +83,6 @@ class RgaSink {
       if (!OK(imblend_t(ovb, zero, dstb, IM_ALPHA_BLEND_SRC_OVER, 1))) {
         if (err) *err = "imblend 自检失败"; return false;
       }
-    }
-    {
-      out_.sync(true);
-      FILE* dbg = fopen("/tmp/blended_bgra.raw", "wb");
-      if (dbg) { fwrite(out_.va(), (size_t)w_ * h_ * 4, 1, dbg); fclose(dbg); }
-      out_.sync(false);
     }
     LOGI("[rga_sink] RGA 合成链路 OK: %dx%d NV12->BGRA + blend\n", w_, h_);
     // 标签字库:setup 成功后再初始化;失败只关标签,不挡管线
@@ -143,9 +138,11 @@ class RgaSink {
     raw_path_ = "/tmp/enc_out.h264";
     rawf_ = fopen(raw_path_.c_str(), "wb");
     if (!rawf_) return false;
+    setvbuf(rawf_, nullptr, _IOFBF, 1 << 20);  // 1MB 缓冲,减少每帧小写入系统调用
     // 流头(SPS/PPS)写在首个 IDR 前,ffprobe 无告警
     const std::vector<uint8_t>& h = enc_.hdr();
     if (!h.empty()) fwrite(h.data(), 1, h.size(), rawf_);
+    start_encoder_thread();
     LOGI("[rga_sink] 裸流 -> %s\n", raw_path_.c_str());
     return true;
   }
@@ -159,6 +156,7 @@ class RgaSink {
       LOGI("[rtsp] 初始化失败: %s\n", err.c_str());
       return false;
     }
+    start_encoder_thread();
     LOGI("[rtsp] 推流中 -> %s\n", url.c_str());
     return true;
   }
@@ -172,6 +170,7 @@ class RgaSink {
     const DecodedFrame& df = f.raw();
 
     // 1) CPU 画图:seg → 小画布(调色板 1:1);det/pose → 全分辨率细线
+    bool ov_sync_begin = false;
     if (redraw) {
       const Result* seg_res = nullptr;
       bool has_det = false;
@@ -203,6 +202,7 @@ class RgaSink {
       const bool has_nav = !nav_text_.empty() && tc_ != nullptr;
       const bool has_ind = ind_.show;
       ov_.sync(true);  // CPU 写窗口
+      ov_sync_begin = true;
       clear_dirty();
       if (has_det || has_nav || has_ind) {
         RgbaView view{ov_.va(), w_, h_, w_, &dirty_cur_};
@@ -224,13 +224,15 @@ class RgaSink {
       dirty_prev_.swap(dirty_cur_);
       dirty_cur_.clear();
       has_det_ = has_det || has_nav || has_ind;
-      ov_.sync(false);  // flush CPU 写,之后 RGA 读
     }
 
     // 导航信息条(左上角):触发条件+数值+帧号。帧号逐帧变,每帧重画;
     // 清除矩形独立记录(与 dirty 机制互不干扰:dirty 只管 redraw 块的内容)
     if (tc_ && (!nav_info_.empty() || info_valid_)) {
-      ov_.sync(true);
+      if (!ov_sync_begin) {
+        ov_.sync(true);
+        ov_sync_begin = true;
+      }
       if (info_valid_) {  // 清上一帧信息条
         const int x0 = std::max(0, info_rect_.x0), y0 = std::max(0, info_rect_.y0);
         const int x1 = std::min(w_, info_rect_.x1), y1 = std::min(h_, info_rect_.y1);
@@ -254,8 +256,8 @@ class RgaSink {
         info_rect_ = {0, 0, std::min(w_, maxw + 16), std::min(h_, y + 4)};
         info_valid_ = true;
       }
-      ov_.sync(false);  // flush CPU 写,之后 RGA 读
     }
+    if (ov_sync_begin) ov_.sync(false);  // 合并 sync:redraw + 信息条一次 flush
     const int64_t t1 = now_ns();
 
     // 2) RGA:视频 NV12 -> BGRA
@@ -282,64 +284,69 @@ class RgaSink {
     }
     const int64_t t2 = now_ns();
 
-    // 4) BGRA -> NV12 + pad 行边缘复制(修复底部绿条:UV=0 渲染成绿色)
+    // 4) BGRA -> NV12(双缓冲轮换)+ pad 行边缘复制(修复底部绿条:UV=0 渲染成绿色)
+    // 先占用一个空闲 nv12 槽(编码线程在 ~5ms 内用完即释放,不必等)
+    int slot = 0;
+    {
+      std::unique_lock<std::mutex> lk(enc_mu_);
+      slot = next_nv12_slot_;
+      next_nv12_slot_ ^= 1;
+      enc_cv_.wait(lk, [&] { return !enc_slot_busy_[slot]; });
+      enc_slot_busy_[slot] = true;
+    }
+    bool cvt_ok = true;
     {
       rga_buffer_t srcb = wrap_out();
-      rga_buffer_t dstn = wrap_nv12();
+      rga_buffer_t dstn = wrap_nv12(slot);
       im_rect r{}; memset(&r, 0, sizeof(r));
-      if (!OK(imcvtcolor_t(srcb, dstn, RK_FORMAT_BGRA_8888, RK_FORMAT_YCbCr_420_SP, IM_COLOR_SPACE_DEFAULT, 1))) {
-        ++fail_; return;
+      if (!OK(imcvtcolor_t(srcb, dstn, RK_FORMAT_BGRA_8888, RK_FORMAT_YCbCr_420_SP, IM_COLOR_SPACE_DEFAULT, 1)))
+        cvt_ok = false;
+      if (cvt_ok) {
+        // CPU 把最后一行真实像素复制到 pad 行(在 sync 窗口内,CPU 写后设备读)
+        nv12_buf_[slot].sync(true);
+        uint8_t* base = nv12_buf_[slot].va();
+        for (int y = h_; y < hs_; ++y)
+          memcpy(base + (size_t)y * ws_, base + (size_t)(h_ - 1) * ws_, ws_);
+        uint8_t* uv = base + (size_t)ws_ * hs_;
+        const int uv_real = h_ / 2;
+        for (int y = uv_real; y < hs_ / 2; ++y)
+          memcpy(uv + (size_t)y * ws_, uv + (size_t)(uv_real - 1) * ws_, ws_);
+        nv12_buf_[slot].sync(false);   // flush CPU 写,之后编码器(设备)直接读
       }
-      // CPU 把最后一行真实像素复制到 pad 行(在 sync 窗口内,CPU 写后设备读)
-      nv12_out_.sync(true);
-      uint8_t* base = nv12_out_.va();
-      for (int y = h_; y < hs_; ++y)
-        memcpy(base + (size_t)y * ws_, base + (size_t)(h_ - 1) * ws_, ws_);
-      uint8_t* uv = base + (size_t)ws_ * hs_;
-      const int uv_real = h_ / 2;
-      for (int y = uv_real; y < hs_ / 2; ++y)
-        memcpy(uv + (size_t)y * ws_, uv + (size_t)(uv_real - 1) * ws_, ws_);
-      nv12_out_.sync(false);   // flush CPU 写,之后编码器(设备)直接读
     }
     const int64_t t3 = now_ns();
-
-    // 5) MPP 硬编:零拷贝 dma-buf 导入
-    bitstream_.clear();
-    const bool ok = enc_.encode_fd(nv12_out_.fd(), nv12_out_.size(), bitstream_);
-    if (!ok) {
-      if (fail_ < 3) LOGI("[rga_sink] encode_fd 失败(第 %llu 次)\n", (unsigned long long)(fail_ + 1));
+    if (!cvt_ok) {
+      { std::lock_guard<std::mutex> lk(enc_mu_); enc_slot_busy_[slot] = false; }
+      enc_cv_.notify_all();
       ++fail_;
       return;
     }
-    if (!bitstream_.empty()) {
-      if (frames_ == 0) {
-        char hex[64] = {0};
-        for (int i = 0; i < 16 && i < (int)bitstream_.size(); ++i)
-          snprintf(hex + i * 2, 3, "%02x", bitstream_[i]);
-        LOGI("[rga_sink] 首个码流 16B: %s (len=%zu)\n", hex, bitstream_.size());
-      }
-      if (rawf_) fwrite(bitstream_.data(), 1, bitstream_.size(), rawf_);
-      if (rtsp_.url() != "") rtsp_.write(bitstream_.data(), bitstream_.size(), frames_, enc_.last_packet_is_key());
+
+    // 5) 交给编码线程(MPP 硬编 + 写裸流/推流异步消费,不阻塞 sink 合成下一帧)
+    {
+      std::lock_guard<std::mutex> lk(enc_mu_);
+      enc_jobs_.push_back({slot, frames_});
     }
+    enc_cv_.notify_all();
     const int64_t t4 = now_ns();
+    double enc_avg = 0;
+    {
+      std::lock_guard<std::mutex> lk(enc_mu_);
+      enc_avg = enc_ms_;
+    }
     ov_ms_ = ov_ms_ * 0.9 + (t1 - t0) / 1e6 * 0.1;
     rga_ms_ = rga_ms_ * 0.9 + (t2 - t1) / 1e6 * 0.1;
     cvt_ms_ = cvt_ms_ * 0.9 + (t3 - t2) / 1e6 * 0.1;
     io_ms_ = io_ms_ * 0.9 + (t4 - t3) / 1e6 * 0.1;
     if (++frames_ % 60 == 0)
-      LOGI("[rga_sink] 60帧均值: overlay=%.1fms rga=%.1fms cvt=%.1fms enc=%.1fms seg重建=%llu\n",
-           ov_ms_, rga_ms_, cvt_ms_, io_ms_, (unsigned long long)seg_rebuilds_);
+      LOGI("[rga_sink] 60帧均值: overlay=%.1fms rga=%.1fms cvt=%.1fms enc=%.1fms(异步) seg重建=%llu\n",
+           ov_ms_, rga_ms_, cvt_ms_, enc_avg, (unsigned long long)seg_rebuilds_);
   }
 
   void close() {
-    // 发 EOS 让编码器 flush 剩余包(不碰数据,无需 sync)
+    // 停编码线程:先做完队列里的帧,再发 EOS flush 剩余包(不碰数据,无需 sync)
+    stop_encoder_thread(true);
     if (rawf_) {
-      std::vector<uint8_t> tail;
-      enc_.encode_fd(nv12_out_.fd(), nv12_out_.size(), tail, true);
-      if (!tail.empty()) {
-        if (rawf_) fwrite(tail.data(), 1, tail.size(), rawf_);
-        if (rtsp_.url() != "") rtsp_.write(tail.data(), tail.size(), frames_, false);
-      }
       fclose(rawf_);
       rawf_ = nullptr;
       // ffmpeg 从裸流文件封装 mp4;裸流无时间戳,必须指定源帧率,否则时长错
@@ -355,14 +362,15 @@ class RgaSink {
     rtsp_.close();
     if (ov_handle_) { releasebuffer_handle(ov_handle_); ov_handle_ = 0; }
     if (out_handle_) { releasebuffer_handle(out_handle_); out_handle_ = 0; }
-    if (nv12_handle_) { releasebuffer_handle(nv12_handle_); nv12_handle_ = 0; }
+    for (int i = 0; i < 2; ++i)
+      if (nv12_handle_[i]) { releasebuffer_handle(nv12_handle_[i]); nv12_handle_[i] = 0; }
     if (seg_full_handle_) { releasebuffer_handle(seg_full_handle_); seg_full_handle_ = 0; }
     if (ov_small_handle_) { releasebuffer_handle(ov_small_handle_); ov_small_handle_ = 0; }
     for (auto& kv : src_handles_) releasebuffer_handle(kv.second);
     src_handles_.clear();
   }
   uint64_t frames() const { return frames_; }
-  uint64_t fails() const { return fail_; }
+  uint64_t fails() const { return fail_.load(); }
 
   // 标签开关(setup 前/后均可调;setup 时才真正初始化字库)
   void enable_labels(bool en, int size_big, int size_small, int alpha_bg) {
@@ -385,6 +393,88 @@ class RgaSink {
  private:
   static constexpr int kNavBannerPx = 36;  // 导航横幅字号(1080p 可读)
   static bool OK(IM_STATUS s) { return s == IM_STATUS_NOERROR || s == IM_STATUS_SUCCESS; }
+
+  void start_encoder_thread() {
+    std::lock_guard<std::mutex> lk(enc_mu_);
+    if (enc_th_.joinable()) return;
+    enc_stop_ = false;
+    enc_eos_ = false;
+    enc_slot_busy_[0] = enc_slot_busy_[1] = false;
+    enc_jobs_.clear();
+    enc_ms_ = 0;
+    enc_th_ = std::thread([this] { encoder_loop(); });
+  }
+
+  void stop_encoder_thread(bool send_eos) {
+    if (!enc_th_.joinable()) return;
+    {
+      std::lock_guard<std::mutex> lk(enc_mu_);
+      enc_eos_ = send_eos;
+      enc_stop_ = true;
+    }
+    enc_cv_.notify_all();
+    enc_th_.join();
+  }
+
+  // 编码线程:排队帧依次 MPP 硬编(零拷贝 dma-buf)+ 写裸流/异步推流
+  void encoder_loop() {
+    ThreadPool::pin_cpu(5);  // 避开 sink(cpu4) 与 depth 忙等核(cpu7)
+    for (;;) {
+      EncJob job;
+      bool have_job = false;
+      {
+        std::unique_lock<std::mutex> lk(enc_mu_);
+        enc_cv_.wait(lk, [&] { return !enc_jobs_.empty() || enc_stop_; });
+        if (!enc_jobs_.empty()) {
+          job = enc_jobs_.front();
+          enc_jobs_.pop_front();
+          have_job = true;
+        }
+      }
+      if (!have_job) break;
+      const int64_t te0 = now_ns();
+      enc_bs_.clear();
+      const bool ok = enc_.encode_fd(nv12_buf_[job.slot].fd(), nv12_buf_[job.slot].size(), enc_bs_);
+      {
+        std::lock_guard<std::mutex> lk(enc_mu_);
+        enc_slot_busy_[job.slot] = false;
+      }
+      enc_cv_.notify_all();
+      if (!ok) {
+        const uint64_t f = fail_.fetch_add(1) + 1;
+        if (f <= 3) LOGI("[rga_sink] encode_fd 失败(第 %llu 次)\n", (unsigned long long)f);
+      } else if (!enc_bs_.empty()) {
+        write_packet(enc_bs_, job.pts, enc_.last_packet_is_key());
+      }
+      double ms = (now_ns() - te0) / 1e6;
+      {
+        std::lock_guard<std::mutex> lk(enc_mu_);
+        enc_ms_ = enc_ms_ * 0.9 + ms * 0.1;
+      }
+    }
+    bool eos = false;
+    {
+      std::lock_guard<std::mutex> lk(enc_mu_);
+      eos = enc_eos_;
+    }
+    if (eos) {
+      std::vector<uint8_t> tail;
+      enc_.encode_fd(nv12_buf_[0].fd(), nv12_buf_[0].size(), tail, true);
+      if (!tail.empty()) write_packet(tail, (int64_t)frames_, false);
+    }
+  }
+
+  void write_packet(const std::vector<uint8_t>& bs, int64_t pts, bool is_key) {
+    if (!first_pkt_logged_) {
+      first_pkt_logged_ = true;
+      char hex[64] = {0};
+      for (int i = 0; i < 16 && i < (int)bs.size(); ++i)
+        snprintf(hex + i * 2, 3, "%02x", bs[i]);
+      LOGI("[rga_sink] 首个码流 16B: %s (len=%zu)\n", hex, bs.size());
+    }
+    if (rawf_) fwrite(bs.data(), 1, bs.size(), rawf_);
+    if (!rtsp_.url().empty()) rtsp_.write(bs.data(), bs.size(), pts, is_key);
+  }
 
   // 只清上一帧画过的脏矩形(替代每帧整幅 memset:1080p 约 8MB);
   // 矩形过多(pose 骨架逐段填充)时退回整幅清零,避免小矩形逐个清反而更慢
@@ -436,8 +526,8 @@ class RgaSink {
     b.wstride = w_; b.hstride = h_;
     return b;
   }
-  rga_buffer_t wrap_nv12() {
-    rga_buffer_t b = wrapbuffer_handle(nv12_handle_, w_, h_, RK_FORMAT_YCbCr_420_SP);
+  rga_buffer_t wrap_nv12(int slot) {
+    rga_buffer_t b = wrapbuffer_handle(nv12_handle_[slot], w_, h_, RK_FORMAT_YCbCr_420_SP);
     b.wstride = ws_; b.hstride = hs_;
     return b;
   }
@@ -492,7 +582,7 @@ class RgaSink {
   std::string mp4_path_;
   rtsp::Pusher rtsp_;
   MppEncoder enc_;
-  std::vector<uint8_t> bitstream_;
+  std::vector<uint8_t> enc_bs_;  // 编码线程独享,复用避免每帧分配
   int w_ = 0, h_ = 0, ws_ = 0, hs_ = 0;
   double fps_ = 30.0;  // 封装 mp4 用(裸流无时间戳)
   bool has_det_ = false, has_seg_ = false;  // 上一帧 overlay 是否有对应图层
@@ -503,8 +593,8 @@ class RgaSink {
   bool info_valid_ = false;
   DmaBuffer out_;
   rga_buffer_handle_t out_handle_ = 0;
-  DmaBuffer nv12_out_;
-  rga_buffer_handle_t nv12_handle_ = 0;
+  DmaBuffer nv12_buf_[2];
+  rga_buffer_handle_t nv12_handle_[2] = {0, 0};
   DmaBuffer ov_;  // 覆盖层(dma-buf,CPU 画 + RGA 混合)
   rga_buffer_handle_t ov_handle_ = 0;
   std::vector<Ir> dirty_prev_, dirty_cur_;  // 上一帧/本帧 ov_ 上画过的矩形
@@ -519,7 +609,20 @@ class RgaSink {
   bool label_en_ = false;
   int lb_big_ = 20, lb_small_ = 14, lb_alpha_ = 180;
   std::unique_ptr<TextCache> tc_;
-  uint64_t frames_ = 0, fail_ = 0;
+  uint64_t frames_ = 0;
+  std::atomic<uint64_t> fail_{0};
+  // 异步编码线程:双 nv12 缓冲 + 任务队列
+  struct EncJob { int slot; int64_t pts; };
+  std::mutex enc_mu_;
+  std::condition_variable enc_cv_;
+  std::deque<EncJob> enc_jobs_;
+  bool enc_slot_busy_[2] = {false, false};
+  bool enc_stop_ = false;
+  bool enc_eos_ = false;
+  int next_nv12_slot_ = 0;
+  double enc_ms_ = 0;
+  std::thread enc_th_;
+  bool first_pkt_logged_ = false;
   uint64_t seg_rebuilds_ = 0;  // seg 调色板重写次数(每 60 帧日志里核对是否还在更新)
   double ov_ms_ = 0, rga_ms_ = 0, cvt_ms_ = 0, io_ms_ = 0;
 };

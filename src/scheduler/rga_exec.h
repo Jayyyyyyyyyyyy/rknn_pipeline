@@ -1,8 +1,10 @@
 #pragma once
-// RGA 执行器:2 个线程,每个模型一个 RgaLetterbox(绑定该模型的 NPU 输入 fd)。
-// 输入:Subscriber 队列;输出:NPU 队列。
+// RGA 执行器:每个订阅者一个线程 + RgaLetterbox(绑定该模型的 NPU 输入 fd)。
+// 输入:Subscriber 队列;输出:按模型分流的 NPU 独立队列(每模型一个消费线程,
+// 互不排队/互不抢同一 context 锁,重模型(depth)不会拖慢 det/seg 的时延)。
 // 多个模型尺寸相同也各写各的输入 buffer(不合并,先跑通)。
 #include <atomic>
+#include <map>
 #include <memory>
 #include <string>
 #include <thread>
@@ -40,30 +42,28 @@ struct PostJob {
   bool infer_ok = false;
 };
 
-// NPU 队列的有效优先级:priority 小者先出,每等待 20ms 升一级(防低优任务饿死)
-struct NpuJobKey {
-  int64_t operator()(const NpuJob& j) const {
-    const int64_t age = now_ns() - j.trace.t_pre_end;
-    return (int64_t)j.priority - age / (20 * 1000000);
-  }
-};
-using NpuQueue = PrioQueue<NpuJob, NpuJobKey>;
-
 class RgaExecutor {
  public:
   RgaExecutor(Monitor& mon, TraceRing* ring) : mon_(mon), ring_(ring) {}
 
-  // 每个 subscriber 一个 in-queue;out 是统一 NPU 优先级队列(由 NpuExecutor 提供)
+  // 每个 subscriber 一个 in-queue;out_qs 是 模型 id -> NPU 队列(由 NpuExecutor 提供)
   bool start(std::vector<Subscriber*> subs,
              const std::vector<std::shared_ptr<ModelSession>>& sessions,
-             NpuQueue& out,
+             std::map<uint32_t, BoundedQueue<NpuJob>*> out_qs,
              int nthreads,
              const int* cpu_ids) {
     for (auto& s : sessions) by_id_[s->cfg.id] = s.get();
     (void)nthreads;
-    (void)cpu_ids;
-    npu_q_ = &out;
-    for (auto* sub : subs) workers_.emplace_back([this, sub] { loop(*sub); });
+    out_qs_ = std::move(out_qs);
+    int i = 0;
+    for (auto* sub : subs) {
+      // RGA 提交/等 fence 线程放 A55 空闲核(cpu_a55[2]/[3]),不抢 A76 的 sink/post/NPU 线程
+      const int cpu = cpu_ids ? cpu_ids[2 + (i++ % 2)] : -1;
+      workers_.emplace_back([this, sub, cpu] {
+        ThreadPool::pin_cpu(cpu);
+        loop(*sub);
+      });
+    }
     return true;
   }
   void stop() {
@@ -76,7 +76,6 @@ class RgaExecutor {
 
  private:
   void loop(Subscriber& sub) {
-    ThreadPool::pin_cpu(-1);  // 不绑;由外层 start 传
     ModelSession* sess = by_id_[sub.model_id];
     TraceRecord r0;
     r0.model_id = sub.model_id;
@@ -110,7 +109,8 @@ class RgaExecutor {
       j.frame = f;  // +1,Pre 完成后 RGA 线程的这份 release
       j.trace = r;
       j.session = sess;
-      if (!npu_q_->push(std::move(j))) {
+      auto it = out_qs_.find(sub.model_id);
+      if (it == out_qs_.end() || !it->second || !it->second->push(std::move(j))) {
         r.drop_reason = 1;
         ring_->push(r);
         f.release();
@@ -132,14 +132,13 @@ class RgaExecutor {
   }
 
  public:
-  // NpuExecutor 注入
-  NpuQueue* npu_q_ = nullptr;
   std::atomic<bool> running_{true};
   Monitor& mon_;
   TraceRing* ring_;
   ThreadPool pool_;
   std::vector<std::thread> workers_;
   std::map<uint32_t, ModelSession*> by_id_;
+  std::map<uint32_t, BoundedQueue<NpuJob>*> out_qs_;
 };
 
 }  // namespace sched

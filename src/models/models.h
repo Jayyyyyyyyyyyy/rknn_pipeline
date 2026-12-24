@@ -51,9 +51,10 @@ struct ModelSession {
 
   bool load(std::string* err) {
     det = std::make_unique<RknnDetector>();
-    // reserved: 固定核;elastic: 先绑 AUTO,由 worker set_core_mask 切换
-    int core_mask = 0;  // AUTO
-    if (cfg.npu_policy == "reserved" && cfg.reserved_core >= 0)
+    // reserved/已分配核:固定单核(避免多模型挤同一核导致时延抖动);
+    // 未分配核(模型数 > 3 时的多余 elastic):AUTO
+    int core_mask = 0;
+    if (cfg.reserved_core >= 0 && cfg.reserved_core < 3)
       core_mask = 1 << cfg.reserved_core;  // RKNN_NPU_CORE_0=1
     if (!det->init(cfg.path, core_mask, err)) return false;
     det->check_outputs(err);

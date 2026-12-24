@@ -24,8 +24,11 @@ struct RegionLock {
 
 // 只展开与半圆相交的连通域(4 邻域),取交集最大的那个写进 region。
 // region/stack 由调用方复用,避免每帧分配。
+// visited 非空时额外提供"访问过的像素下标"列表:跨帧只需清理/转换这些像素,
+// 省掉每次整幅 region 清 0(640x640=400KB)与全图重标;BFS 用打包坐标避免逐像素除法。
 inline RegionLock nav_lock_region(const PathMaskView& v, int path_class, const AnchorSpec& a,
-                                  std::vector<uint8_t>* region, std::vector<int>* stack) {
+                                  std::vector<uint8_t>* region, std::vector<int>* stack,
+                                  std::vector<int>* visited = nullptr) {
   RegionLock out;
   if (!v.mask || v.w <= 0 || v.h <= 0 || !region || !stack) return out;
   const PathMaskBounds b = nav_mask_bounds(v);
@@ -42,48 +45,109 @@ inline RegionLock nav_lock_region(const PathMaskView& v, int path_class, const A
   const int y1 = std::min(b.cy1, (int)std::floor(acy));
   if (x1 < x0 || y1 < y0) return out;
 
-  const size_t n = (size_t)v.w * (size_t)v.h;
-  region->assign(n, 0);  // 0=未访问,k>=1 连通域编号
+  const int W = v.w;
+  const size_t n = (size_t)W * (size_t)v.h;
+  // visited 存已访问的行段三元组 (y, x0, x1):下一帧按段清零/转换,无需整幅 assign;
+  // flood fill 按行段展开(扫描线),每段 memset 标记,避免逐像素压栈/分支
+  std::vector<int> local_vis;
+  std::vector<int>* vis = visited ? visited : &local_vis;
+  if (visited && region->size() == n) {
+    uint8_t* rg = region->data();
+    for (size_t i = 0; i + 2 < vis->size(); i += 3)
+      std::memset(rg + (size_t)(*vis)[i] * W + (*vis)[i + 1], 0,
+                  (size_t)((*vis)[i + 2] - (*vis)[i + 1] + 1));
+  } else {
+    region->assign(n, 0);  // 0=未访问,k>=1 连通域编号
+  }
+  vis->clear();
   stack->clear();
+  (void)stack;
+  uint8_t* reg = region->data();
+  const uint8_t* mask = v.mask;
 
+  // 半圆逐行整数 x 区间(先按原 float 判定求精确边界)
+  const int ny = y1 - y0 + 1;
+  std::vector<int> row_lo((size_t)ny), row_hi((size_t)ny);
+  for (int i = 0; i < ny; ++i) {
+    const float dy = (float)(y0 + i) - acy;
+    int lo = 1, hi = 0;
+    for (int mx = x0; mx <= x1; ++mx) {
+      const float dx = (float)mx - acx;
+      if (dx * dx + dy * dy <= rpx * rpx) {
+        if (hi < lo) lo = mx;
+        hi = mx;
+      }
+    }
+    row_lo[i] = lo;
+    row_hi[i] = hi;
+  }
   auto in_semi = [&](int mx, int my) {
-    if (my > y1) return false;
-    const float dx = mx - acx, dy = my - acy;
-    return dx * dx + dy * dy <= rpx * rpx;
+    if (my < y0 || my > y1) return false;
+    const int r = my - y0;
+    return mx >= row_lo[r] && mx <= row_hi[r];
   };
 
   int best_label = 0, best_overlap = 0, best_px = 0;
   float best_sx = 0.f, best_sy = 0.f;
   int label = 0;
   for (int my = y0; my <= y1; ++my) {
-    const uint8_t* row = v.mask + (size_t)my * v.w;
+    const uint8_t* row = mask + (size_t)my * W;
+    uint8_t* rrow = reg + (size_t)my * W;
     for (int mx = x0; mx <= x1; ++mx) {
-      const size_t si = (size_t)my * v.w + mx;
-      if (row[mx] != cls || (*region)[si] != 0 || !in_semi(mx, my)) continue;
+      if (row[mx] != cls || rrow[mx] != 0 || !in_semi(mx, my)) continue;
       if (label >= 254) break;  // 编号用尽(极少见),不再展开新连通域
       ++label;
+      const uint8_t lab = (uint8_t)label;
       int overlap = 0, px = 0;
       float sumx = 0.f, sumy = 0.f;
-      (*region)[si] = (uint8_t)label;
-      stack->push_back((int)si);
-      while (!stack->empty()) {
-        const int idx = stack->back();
-        stack->pop_back();
-        const int cy = idx / v.w, cx = idx % v.w;
-        ++px;
-        if (in_semi(cx, cy)) {
-          ++overlap;
-          sumx += cx;
-          sumy += cy;
+      const size_t comp0 = vis->size();
+      auto add_run = [&](int y, int l, int r) {
+        uint8_t* rr = reg + (size_t)y * W;
+        std::memset(rr + l, lab, (size_t)(r - l + 1));
+        vis->push_back(y);
+        vis->push_back(l);
+        vis->push_back(r);
+        px += r - l + 1;
+        if (y >= y0 && y <= y1) {
+          const int ri = y - y0;
+          const int ol = std::max(l, row_lo[ri]), orr = std::min(r, row_hi[ri]);
+          if (orr >= ol) {
+            const int c = orr - ol + 1;
+            overlap += c;
+            sumx += (float)(ol + orr) * 0.5f * (float)c;
+            sumy += (float)y * (float)c;
+          }
         }
-        const int nbx[4] = {cx - 1, cx + 1, cx, cx};
-        const int nby[4] = {cy, cy, cy - 1, cy + 1};
-        for (int k = 0; k < 4; ++k) {
-          if (nbx[k] < b.cx0 || nbx[k] > b.cx1 || nby[k] < b.cy0 || nby[k] > b.cy1) continue;
-          const size_t ni = (size_t)nby[k] * v.w + nbx[k];
-          if ((*region)[ni] != 0 || v.mask[ni] != cls) continue;
-          (*region)[ni] = (uint8_t)label;
-          stack->push_back((int)ni);
+      };
+      // 从种子向左右扩成整段
+      {
+        const uint8_t* rowp = mask + (size_t)my * W;
+        const uint8_t* regp = reg + (size_t)my * W;
+        int l = mx, r = mx;
+        while (l > b.cx0 && rowp[l - 1] == cls && regp[l - 1] == 0) --l;
+        while (r < b.cx1 && rowp[r + 1] == cls && regp[r + 1] == 0) ++r;
+        add_run(my, l, r);
+      }
+      // 以已访问行段为队列,向上下相邻行展开
+      for (size_t qi = comp0; qi + 2 < vis->size(); qi += 3) {
+        const int y = (*vis)[qi], l0 = (*vis)[qi + 1], r0 = (*vis)[qi + 2];
+        for (int dir = -1; dir <= 1; dir += 2) {
+          const int yy = y + dir;
+          if (yy < b.cy0 || yy > b.cy1) continue;
+          const uint8_t* rowp = mask + (size_t)yy * W;
+          const uint8_t* regp = reg + (size_t)yy * W;
+          int x = l0;
+          while (x <= r0) {
+            if (rowp[x] != cls || regp[x] != 0) {
+              ++x;
+              continue;
+            }
+            int l = x, r = x;
+            while (l > b.cx0 && rowp[l - 1] == cls && regp[l - 1] == 0) --l;
+            while (r < b.cx1 && rowp[r + 1] == cls && regp[r + 1] == 0) ++r;
+            add_run(yy, l, r);
+            x = r + 1;
+          }
         }
       }
       if (overlap > best_overlap) {
@@ -95,8 +159,21 @@ inline RegionLock nav_lock_region(const PathMaskView& v, int path_class, const A
       }
     }
   }
-  if (!best_label || best_overlap <= 0) return out;
-  for (size_t i = 0; i < n; ++i) (*region)[i] = (*region)[i] == (uint8_t)best_label ? 1 : 0;
+  if (best_label && best_overlap > 0) {
+    const uint8_t lab = (uint8_t)best_label;
+    for (size_t i = 0; i + 2 < vis->size(); i += 3) {
+      const int y = (*vis)[i], l = (*vis)[i + 1], r = (*vis)[i + 2];
+      uint8_t* rr = reg + (size_t)y * W;
+      const uint8_t put = rr[l] == lab ? 1 : 0;
+      std::memset(rr + l, put, (size_t)(r - l + 1));
+    }
+  } else {
+    for (size_t i = 0; i + 2 < vis->size(); i += 3) {
+      const int y = (*vis)[i], l = (*vis)[i + 1], r = (*vis)[i + 2];
+      std::memset(reg + (size_t)y * W + l, 0, (size_t)(r - l + 1));
+    }
+    return out;
+  }
   out.found = true;
   out.overlap_px = best_overlap;
   out.region_px = best_px;

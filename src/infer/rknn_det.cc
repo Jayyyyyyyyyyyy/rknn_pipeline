@@ -87,8 +87,8 @@ bool RknnDetector::init(const std::string& path, int core_mask, std::string* err
     m.dtype = dt;
     metas.push_back(m);
 
-    size_t sz = a.size_with_stride ? a.size_with_stride : a.n_elems;
-    rknn_tensor_mem* mem = rknn_create_mem(ctx_, (uint32_t)sz);
+    size_t alloc = a.size_with_stride ? a.size_with_stride : a.n_elems;
+    rknn_tensor_mem* mem = rknn_create_mem(ctx_, (uint32_t)alloc);
     if (!mem) return fail("rknn_create_mem(output) 失败");
     out_mems_.push_back(mem);
     ret = rknn_set_io_mem(ctx_, mem, &out_attrs_[i]);
@@ -100,7 +100,16 @@ bool RknnDetector::init(const std::string& path, int core_mask, std::string* err
     q.c = m.c; q.h = m.h; q.w = m.w;
     q.w_stride = a.w_stride ? (int)a.w_stride : m.w;
     q.zp = a.zp; q.scale = a.scale;
-    q.nbytes = (int)(a.size_with_stride ? a.size_with_stride : a.size);
+    // 快照只需真实数据字节数:size_with_stride 含驱动对齐填充(seg 1.6x/depth 8x),
+    // 按 c 个平面、h 行、行跨度 w_stride 算末尾有效元素,再以 a.size 封顶
+    const size_t elem = dt == DType::F16 ? 2 : dt == DType::F32 ? 4 : 1;
+    const size_t ws = (size_t)q.w_stride;
+    const size_t need = (m.c > 0 && m.h > 0 && m.w > 0)
+                            ? (((size_t)(m.c - 1) * (size_t)m.h + (size_t)(m.h - 1)) * ws + (size_t)m.w) * elem
+                            : 0;
+    size_t sz = need ? need : (a.size ? (size_t)a.size : alloc);
+    if (sz > alloc) sz = alloc;
+    q.nbytes = (int)sz;
     outs.push_back(q);
   }
   return true;

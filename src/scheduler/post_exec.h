@@ -53,6 +53,53 @@ inline void depth_row_f16_to_cm(const uint16_t* src, int w, uint16_t* dst) {
   }
 }
 
+#ifdef POST_HAVE_NEON
+// 分割类别直方图(0..N-1):16 字节/次,每类一次 vceqq+vpadalq 累加到 u16 向量,
+// 每 4KB 刷入 u64 计数;N 为编译期常量以完全展开,仅统计 <N 的类别
+template <int N>
+inline void seg_hist_neon_n(const uint8_t* p, size_t n, uint64_t* hist) {
+  uint16x8_t acc[N];
+  uint8x16_t lit[N];
+  for (int c = 0; c < N; ++c) {
+    acc[c] = vdupq_n_u16(0);
+    lit[c] = vdupq_n_u8((uint8_t)c);
+  }
+  const uint8x16_t one = vdupq_n_u8(1);
+  size_t i = 0;
+  while (i + 16 <= n) {
+    const uint8x16_t v = vld1q_u8(p + i);
+    for (int c = 0; c < N; ++c)
+      acc[c] = vpadalq_u8(acc[c], vandq_u8(vceqq_u8(v, lit[c]), one));
+    i += 16;
+    if ((i & 4095u) == 0) {
+      for (int c = 0; c < N; ++c) {
+        hist[c] += vaddlvq_u16(acc[c]);
+        acc[c] = vdupq_n_u16(0);
+      }
+    }
+  }
+  for (int c = 0; c < N; ++c) hist[c] += vaddlvq_u16(acc[c]);
+  for (; i < n; ++i)
+    if (p[i] < N) ++hist[p[i]];
+}
+
+inline void seg_hist_neon(const uint8_t* p, size_t n, int nbins, uint64_t* hist) {
+  switch (nbins) {
+    case 1: seg_hist_neon_n<1>(p, n, hist); break;
+    case 2: seg_hist_neon_n<2>(p, n, hist); break;
+    case 3: seg_hist_neon_n<3>(p, n, hist); break;
+    case 4: seg_hist_neon_n<4>(p, n, hist); break;
+    case 5: seg_hist_neon_n<5>(p, n, hist); break;
+    case 6: seg_hist_neon_n<6>(p, n, hist); break;
+    case 7: seg_hist_neon_n<7>(p, n, hist); break;
+    case 8: seg_hist_neon_n<8>(p, n, hist); break;
+    default:
+      for (size_t i = 0; i < n; ++i)
+        if (p[i] < 16) ++hist[p[i]];
+  }
+}
+#endif
+
 class PostExecutor {
  public:
   PostExecutor(Monitor& mon, TraceRing* ring) : mon_(mon), ring_(ring) {}
@@ -157,8 +204,12 @@ class PostExecutor {
       out.num_classes = s.segp.num_classes();
       // 类别直方图(前 16 类)
       uint64_t hist[16] = {};
+#ifdef POST_HAVE_NEON
+      seg_hist_neon(out.mask.data(), out.mask.size(), s.segp.num_classes(), hist);
+#else
       for (uint8_t v : out.mask)
         if (v < 16) ++hist[v];
+#endif
       memcpy(out.hist, hist, sizeof(hist));
       return true;
     }

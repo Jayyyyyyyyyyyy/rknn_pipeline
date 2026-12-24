@@ -1,9 +1,8 @@
 #pragma once
-// NPU 执行器:3 Worker 绑 Core0/1/2,优先级队列 + 老化。
-// 混合模式:reserved 模型的任务只进预留核;elastic 任务进弹性核。
-// 同一 context 同一时刻只有一个线程用:每个 worker 对每个模型 dup 一个 ctx。
-//   当前实现:每个 worker 持有独立的 RknnDetector(独立 ctx,权重各自加载)。
-//   代价是内存 ×3;等 rknn_dup_context 验证后再切。
+// NPU 执行器:每模型 1 个专职 worker + 独立输入队列(容量小、满丢最旧)。
+// 同一 rknn_context 不能并发 rknn_run;模型间 NPU 并行由 NPU 驱动调度,
+// CPU 侧线程各绑不同 A76 核(避开 sink 主线程的 cpu_a76[0]),重模型(depth)
+// 的慢推理只阻塞自己的队列,det/seg 始终由各自线程立刻取走最新帧。
 #include <algorithm>
 #include <atomic>
 #include <memory>
@@ -20,47 +19,48 @@
 
 namespace sched {
 
-// 优先级队列的 key 定义在 rga_exec.h(NpuJobKey),队列本体是 core/queue.h 的 PrioQueue
-
 class NpuExecutor {
  public:
   NpuExecutor(Monitor& mon, TraceRing* ring) : mon_(mon), ring_(ring) {}
 
   bool start(std::vector<std::shared_ptr<ModelSession>> sessions,
-             NpuQueue& in,
+             std::map<uint32_t, BoundedQueue<NpuJob>*> in_qs,
              BoundedQueue<PostJob>& out,
              int nworkers,
              const int* cpu_ids) {
-    in_ = &in;
+    (void)nworkers;
     out_ = &out;
     sessions_ = std::move(sessions);
+    in_qs_ = std::move(in_qs);
     for (auto& s : sessions_) by_id_[s->cfg.id] = s.get();
     running_ = true;
-    for (int i = 0; i < nworkers; ++i) {
-      const int core = (i < 3) ? i : (i % 3);
-      workers_.emplace_back([this, core, cpu = cpu_ids ? cpu_ids[i] : -1] { worker(core, cpu); });
+    for (size_t i = 0; i < sessions_.size(); ++i) {
+      ModelSession* s = sessions_[i].get();
+      BoundedQueue<NpuJob>* q = nullptr;
+      auto it = in_qs_.find(s->cfg.id);
+      if (it != in_qs_.end()) q = it->second;
+      // 避开 cpu_ids[0](sink 线程):core 5/6/7 分给各模型专职 worker
+      const int cpu = cpu_ids ? cpu_ids[1 + (int)(i % 3)] : -1;
+      workers_.emplace_back([this, s, q, cpu] { worker(s, q, cpu); });
     }
     return true;
   }
   void stop() {
     running_ = false;
-    in_->stop();
+    for (auto& kv : in_qs_)
+      if (kv.second) kv.second->stop();
     for (auto& t : workers_)
       if (t.joinable()) t.join();
     workers_.clear();
   }
 
  private:
-  void worker(int npu_core, int cpu_id) {
+  void worker(ModelSession* s, BoundedQueue<NpuJob>* in, int cpu_id) {
     if (cpu_id >= 0) ThreadPool::pin_cpu(cpu_id);
-    // 同一 rknn_context 不能并发 rknn_run(RK3588 上 dup ctx 后首次 run 也会 SEGV)。
-    // 用共享 ctx + 每 session 一把锁;并发度受限于该模型的 rknn_run,
-    // 不同模型之间仍可并行。
-    (void)npu_core;
     while (running_.load()) {
+      if (!in) break;
       NpuJob j;
-      if (!in_->pop(j)) break;
-      ModelSession* s = (ModelSession*)j.session;
+      if (!in->pop(j)) break;
       if (!s) continue;
       TraceRecord r = j.trace;
       r.npu_core = (int8_t)-1;
@@ -94,13 +94,10 @@ class NpuExecutor {
   Monitor& mon_;
   TraceRing* ring_;
   BoundedQueue<PostJob>* out_ = nullptr;
-  NpuQueue* in_ = nullptr;
+  std::map<uint32_t, BoundedQueue<NpuJob>*> in_qs_;
   std::vector<std::shared_ptr<ModelSession>> sessions_;
   std::map<uint32_t, ModelSession*> by_id_;
   std::vector<std::thread> workers_;
-  // 同一 RknnDetector 不能并发 rknn_run
-  std::mutex ctx_mu_[8];  // 按 model_id;简单起见一个全局锁
-  std::mutex run_mu_;
 };
 
 }  // namespace sched

@@ -41,16 +41,26 @@ class NavStage {
   }
 
   // 每帧调用。返回 true = 产生新播报事件(*ev 有效)
-  bool update(const JoinedFrame& j, int frame_w, int frame_h, int64_t now_us, NavEvent* ev) {
+  // input_changed=false:本帧没有任何模型新结果(聚合快照与上帧相同),跳过
+  // 擦除/区域锁定/扫描/引导的重复 CPU 计算,沿用缓存的几何量,仍更新决策滞回时间基
+  bool update(const JoinedFrame& j, int frame_w, int frame_h, int64_t now_us, NavEvent* ev,
+              bool input_changed = true) {
     const bool dbg = std::getenv("RKNN_NAV_DEBUG") != nullptr;
     const Result* r = find_seg(j);
     const int64_t cap_us = r && r->t_capture_ns > 0 ? r->t_capture_ns / 1000 : 0;
     const bool fresh =
         r && r->ok && !r->data.mask.empty() && r->data.mask_w > 0 && r->data.mask_h > 0 &&
         cap_us > 0 && now_us - cap_us <= (int64_t)cfg_.max_result_age_ms * 1000;
-    perc_ = NavPerception{};
-    perc_.t_us = now_us;
-    if (fresh) {
+    if (!fresh) {
+      perc_ = NavPerception{};
+      perc_.t_us = now_us;
+      geom_valid_ = false;
+    } else if (!input_changed && geom_valid_) {
+      perc_.t_us = now_us;
+      perc_.seg_age_ms = (int)((now_us - cap_us) / 1000);
+    } else {
+      perc_ = NavPerception{};
+      perc_.t_us = now_us;
       perc_.seg_age_ms = (int)((now_us - cap_us) / 1000);
       PathMaskView v;
       v.mask = r->data.mask.data();
@@ -80,7 +90,8 @@ class NavStage {
 
       CorridorResult c;
       GuideResult g;
-      RegionLock rl = nav_lock_region(v, cfg_.path_class, as, &region_buf_, &flood_stack_);
+      RegionLock rl = nav_lock_region(v, cfg_.path_class, as, &region_buf_, &flood_stack_,
+                                       &region_visited_);
       if (rl.found) {
         PathMaskView vr = v;
         vr.mask = region_buf_.data();
@@ -147,6 +158,7 @@ class NavStage {
                   nav_side_name(o.side), o.dist_m, o.block_ratio, o.cx_norm, o.cls);
         }
       }
+      geom_valid_ = true;
     }
     const bool emitted = dec_->update(perc_, ev);
     if (dbg && emitted)
@@ -177,5 +189,7 @@ class NavStage {
   std::vector<uint8_t> mask_erased_;  // 擦除 det 框后的类别图副本(复用)
   std::vector<uint8_t> region_buf_;   // 锚点半圆锁定的连通域(1=锁定区域)
   std::vector<int> flood_stack_;      // 连通域展开栈(复用)
+  std::vector<int> region_visited_;   // 上次锁定展开访问过的行段 (y,x0,x1) 三元组(增量清理/转换)
+  bool geom_valid_ = false;           // perc_ 里的几何量是否可复用
   NavTargetSmoother smoother_;        // 目标点 EMA(唯一平滑源)
 };

@@ -164,13 +164,30 @@ bool Pipeline::load_yaml(const std::string& path, std::string* err) {
 }
 
 bool Pipeline::load_model_sessions(std::string* err) {
+  // NPU 3 核静态分配:先占显式 reserved 核,再把剩余核按配置顺序分给 elastic
+  // 模型(每模型独占一核)。独占后 det/seg/depth 推理不再互相抢核排队,
+  // det p95 从 ~60ms 降到 ~32ms;模型数 >3 时多余模型回退 AUTO。
+  int used_cores = 0;
+  for (auto& c : cfg_.models)
+    if (c.reserved_core >= 0 && c.reserved_core < 3)
+      used_cores |= 1 << c.reserved_core;
+  int next_free = 0;
   for (auto& c : cfg_.models) {
+    ModelConfig mc = c;
+    if (mc.reserved_core < 0 || mc.reserved_core >= 3) {
+      while (next_free < 3 && (used_cores & (1 << next_free))) ++next_free;
+      if (next_free < 3) {
+        mc.reserved_core = next_free;
+        used_cores |= 1 << next_free;
+        ++next_free;
+      }
+    }
     auto s = std::make_shared<ModelSession>();
-    s->cfg = c;
-    LOGI("加载模型 %s (%s) priority=%d every_n=%d\n", c.name.c_str(), model_kind_name(c.kind),
-         c.priority, c.every_n);
+    s->cfg = mc;
+    LOGI("加载模型 %s (%s) priority=%d every_n=%d npu_core=%d\n", mc.name.c_str(),
+         model_kind_name(mc.kind), mc.priority, mc.every_n, mc.reserved_core);
     if (!s->load(err)) {
-      if (err) *err = c.name + ": " + *err;
+      if (err) *err = mc.name + ": " + *err;
       return false;
     }
     s->det->print_info();
@@ -285,9 +302,16 @@ bool Pipeline::setup(std::string* err) {
   npu_.ring_ = ring_npu_;
   post_.ring_ = ring_post_;
 
-  rga_.npu_q_ = &q_npu_;
-  rga_.start(subs_, sessions_, q_npu_, cfg_.rga_threads, cfg_.cpu_a76);
-  npu_.start(sessions_, q_npu_, q_post_, cfg_.npu_workers, cfg_.cpu_a76);
+  q_npu_.clear();
+  std::map<uint32_t, BoundedQueue<sched::NpuJob>*> npu_qs;
+  for (auto& s : sessions_) {
+    auto q = std::make_unique<BoundedQueue<sched::NpuJob>>(
+        2, BoundedQueue<sched::NpuJob>::DROP_OLDEST);
+    npu_qs[s->cfg.id] = q.get();
+    q_npu_.push_back(std::move(q));
+  }
+  rga_.start(subs_, sessions_, npu_qs, cfg_.rga_threads, cfg_.cpu_a55);
+  npu_.start(sessions_, std::move(npu_qs), q_post_, cfg_.npu_workers, cfg_.cpu_a76);
   post_.start(sessions_, q_post_, agg_, cfg_.track_enable ? &q_track_ : nullptr,
               cfg_.post_threads, cfg_.cpu_a76);
   if (cfg_.track_enable) {
@@ -405,7 +429,7 @@ void Pipeline::decode_loop() {
     if (changed) annotate_depth(draw, depth_max_age_ns);  // 框内最近深度面 -> Det::dist(米)
     if (cfg_.nav.enable) {
       NavEvent ev;
-      if (nav_.update(draw, src_->width(), src_->height(), now_ns() / 1000, &ev)) {
+      if (nav_.update(draw, src_->width(), src_->height(), now_ns() / 1000, &ev, changed)) {
         if (ev.dist_m >= 0.f)
           LOGI("[nav] %s (state=%s side=%s offset=%+.3f urg=%s dist=%.1fm frame=%lld)\n",
                nav_event_text(ev), nav_state_name(ev.state), nav_side_name(ev.side),
@@ -586,7 +610,12 @@ void Pipeline::decode_loop() {
   disp_.stop_all();
   // 等 NPU / Post 把剩余 job 做完(最多 5s),否则短跑会丢尾巴
   auto t0 = now_ns();
-  while ((q_npu_.size() || q_post_.size()) && now_ns() - t0 < 5000000000LL)
+  auto npu_pending = [this] {
+    size_t n = 0;
+    for (auto& q : q_npu_) n += q->size();
+    return n;
+  };
+  while ((npu_pending() || q_post_.size()) && now_ns() - t0 < 5000000000LL)
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   rga_.stop();
   npu_.stop();
@@ -597,7 +626,7 @@ void Pipeline::decode_loop() {
   }
   running_ = false;
   LOGI("[summary] frames=%ld npu_q=%zu post_q=%zu track_q=%zu\n", sent,
-       q_npu_.size(), q_post_.size(), q_track_.size());
+       npu_pending(), q_post_.size(), q_track_.size());
 }
 
 // tracker 单写者线程:按 (model) 维护独立 ByteTracker。

@@ -8,6 +8,11 @@
 #include <cstring>
 #include <vector>
 
+#if defined(__ARM_NEON) && defined(__aarch64__)
+#include <arm_neon.h>
+#define RGBA_HAVE_NEON 1
+#endif
+
 #include "../postprocess/yolo26_post.h"
 
 struct Ir { int x0, y0, x1, y1; };  // 半开矩形 [x0,x1) x [y0,y1)
@@ -45,16 +50,30 @@ inline Bgra premul(Bgra c) {
           (uint8_t)((c.r * c.a + 127) / 255), c.a};
 }
 
-// 填充 [x0,x1) x [y0,y1)
-inline void rgba_fill(const RgbaView& im, int x0, int y0, int x1, int y1, Bgra c) {
+// 合并记录一次粗粒度脏矩形(线段/圆等不再逐小段 push,避免脏区数量爆炸
+// 触发整幅 8MB memset 回退)
+inline void rgba_mark(const RgbaView& im, int x0, int y0, int x1, int y1) {
+  if (!im.dirty) return;
+  x0 = std::max(0, x0); y0 = std::max(0, y0);
+  x1 = std::min(im.w, x1); y1 = std::min(im.h, y1);
+  if (x1 > x0 && y1 > y0) im.dirty->push_back({x0, y0, x1, y1});
+}
+
+// 填充 [x0,x1) x [y0,y1),不记脏区(内部用)
+inline void rgba_fill_raw(const RgbaView& im, int x0, int y0, int x1, int y1, Bgra c) {
   x0 = std::max(0, x0); y0 = std::max(0, y0);
   x1 = std::min(im.w, x1); y1 = std::min(im.h, y1);
   if (x1 <= x0 || y1 <= y0) return;
-  if (im.dirty) im.dirty->push_back({x0, y0, x1, y1});
   for (int y = y0; y < y1; ++y) {
     Bgra* row = (Bgra*)(im.data + (size_t)y * im.stride * 4);
     for (int x = x0; x < x1; ++x) row[x] = c;
   }
+}
+
+// 填充 [x0,x1) x [y0,y1)
+inline void rgba_fill(const RgbaView& im, int x0, int y0, int x1, int y1, Bgra c) {
+  rgba_mark(im, x0, y0, x1, y1);
+  rgba_fill_raw(im, x0, y0, x1, y1, c);
 }
 
 inline void rgba_rect(const RgbaView& im, int x1, int y1, int x2, int y2, int t, Bgra c) {
@@ -70,23 +89,26 @@ inline void rgba_line(const RgbaView& im, int x0, int y0, int x1, int y1, int t,
   const int step = std::max(1, t);
   for (int i = 0; i <= n; i += step) {
     const int x = x0 + (int)((long long)dx * i / n), y = y0 + (int)((long long)dy * i / n);
-    rgba_fill(im, x - t / 2, y - t / 2, x - t / 2 + t, y - t / 2 + t, c);
+    rgba_fill_raw(im, x - t / 2, y - t / 2, x - t / 2 + t, y - t / 2 + t, c);
   }
+  rgba_mark(im, std::min(x0, x1) - t, std::min(y0, y1) - t, std::max(x0, x1) + t + 1, std::max(y0, y1) + t + 1);
 }
 
 inline void rgba_circle(const RgbaView& im, int cx, int cy, int r, Bgra c) {
   for (int dy = -r; dy <= r; ++dy) {
     const int hw = (int)std::lround(std::sqrt((double)(r * r - dy * dy)));
-    rgba_fill(im, cx - hw, cy + dy, cx + hw + 1, cy + dy + 1, c);
+    rgba_fill_raw(im, cx - hw, cy + dy, cx + hw + 1, cy + dy + 1, c);
   }
+  rgba_mark(im, cx - r, cy - r, cx + r + 1, cy + r + 1);
 }
 
 // 上半圆片(圆心贴底边,只画 dy<=0 的半边):锚点范围用
 inline void rgba_half_disc(const RgbaView& im, int cx, int cy, int r, Bgra c) {
   for (int dy = -r; dy <= 0; ++dy) {
     const int hw = (int)std::lround(std::sqrt((double)(r * r - dy * dy)));
-    rgba_fill(im, cx - hw, cy + dy, cx + hw + 1, cy + dy + 1, c);
+    rgba_fill_raw(im, cx - hw, cy + dy, cx + hw + 1, cy + dy + 1, c);
   }
+  rgba_mark(im, cx - r, cy - r, cx + r + 1, cy + 1);
 }
 
 // 上半圆弧线(厚度 t)
@@ -96,8 +118,9 @@ inline void rgba_half_arc(const RgbaView& im, int cx, int cy, int r, int t, Bgra
     const double a = 3.14159265358979 * i / n;
     const int x = cx + (int)std::lround(r * std::cos(a));
     const int y = cy - (int)std::lround(r * std::sin(a));
-    rgba_fill(im, x - t / 2, y - t / 2, x - t / 2 + t, y - t / 2 + t, c);
+    rgba_fill_raw(im, x - t / 2, y - t / 2, x - t / 2 + t, y - t / 2 + t, c);
   }
+  rgba_mark(im, cx - r - t, cy - r - t, cx + r + t + 1, cy + t + 1);
 }
 
 // 检测类别配色(8 色循环,与 nv12_draw 的 class_color 同源但走 RGB)
@@ -150,6 +173,37 @@ inline void rgba_draw_dets(const RgbaView& im, const std::vector<Det>& dets, flo
 inline void rgba_mask_small(const RgbaView& im, const uint8_t* mask, int mw,
                             int skip_x, int skip_y, uint8_t alpha) {
   static const int pal[4][3] = {{144,238,144},{255,150,150},{255,236,139},{173,216,230}};
+  Bgra lut[4];
+  for (int c = 0; c < 4; ++c) lut[c] = rgb_to_bgra(pal[c][0], pal[c][1], pal[c][2], alpha);
+#ifdef RGBA_HAVE_NEON
+  // 16 像素/次:每个通道用 16 项 TBL 查表(索引 >=16 自动得 0,
+  // 索引 4..15 表项为 0),再 vst4q 交织成 BGRA 写出 64 字节
+  alignas(16) uint8_t tb[16] = {lut[0].b, lut[1].b, lut[2].b, lut[3].b};
+  alignas(16) uint8_t tg[16] = {lut[0].g, lut[1].g, lut[2].g, lut[3].g};
+  alignas(16) uint8_t tr[16] = {lut[0].r, lut[1].r, lut[2].r, lut[3].r};
+  alignas(16) uint8_t ta[16] = {lut[0].a, lut[1].a, lut[2].a, lut[3].a};
+  const uint8x16_t vtbl_b = vld1q_u8(tb), vtbl_g = vld1q_u8(tg);
+  const uint8x16_t vtbl_r = vld1q_u8(tr), vtbl_a = vld1q_u8(ta);
+  for (int y = 0; y < im.h; ++y) {
+    const uint8_t* mrow = mask + (size_t)(y + skip_y) * mw + skip_x;
+    uint8_t* row = im.data + (size_t)y * im.stride * 4;
+    int x = 0;
+    for (; x + 16 <= im.w; x += 16) {
+      const uint8x16_t idx = vld1q_u8(mrow + x);
+      uint8x16x4_t o;
+      o.val[0] = vqtbl1q_u8(vtbl_b, idx);
+      o.val[1] = vqtbl1q_u8(vtbl_g, idx);
+      o.val[2] = vqtbl1q_u8(vtbl_r, idx);
+      o.val[3] = vqtbl1q_u8(vtbl_a, idx);
+      vst4q_u8(row + (size_t)x * 4, o);
+    }
+    for (; x < im.w; ++x) {
+      const uint8_t v = mrow[x];
+      Bgra* p = (Bgra*)(row + (size_t)x * 4);
+      *p = v < 4 ? lut[v] : Bgra{0, 0, 0, 0};
+    }
+  }
+#else
   Bgra lut[256];
   for (int c = 0; c < 256; ++c)
     lut[c] = c < 4 ? rgb_to_bgra(pal[c][0], pal[c][1], pal[c][2], alpha) : Bgra{0, 0, 0, 0};
@@ -158,4 +212,5 @@ inline void rgba_mask_small(const RgbaView& im, const uint8_t* mask, int mw,
     Bgra* row = (Bgra*)(im.data + (size_t)y * im.stride * 4);
     for (int x = 0; x < im.w; ++x) row[x] = lut[mrow[x]];
   }
+#endif
 }

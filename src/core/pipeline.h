@@ -125,7 +125,8 @@ class Pipeline {
   std::vector<std::shared_ptr<ModelSession>> sessions_;
   std::vector<Subscriber*> subs_;
 
-  sched::NpuQueue q_npu_{8, sched::NpuJobKey{}};  // 优先级 + 老化;满则丢最差(容量小=排队上限小,结果更新鲜)
+  // 每模型一个独立 NPU 队列(容量小、满丢最旧):重模型排队不拖累轻模型时延
+  std::vector<std::unique_ptr<BoundedQueue<sched::NpuJob>>> q_npu_;
   BoundedQueue<sched::PostJob> q_post_{16, BoundedQueue<sched::PostJob>::DROP_OLDEST};
   BoundedQueue<Result> q_track_{32, BoundedQueue<Result>::DROP_OLDEST};
   BoundedQueue<SinkJob> q_sink_{4, BoundedQueue<SinkJob>::DROP_NEW};  // 满则等,不丢帧
