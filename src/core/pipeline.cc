@@ -90,19 +90,24 @@ bool Pipeline::load_yaml(const std::string& path, std::string* err) {
     }
     if (auto o = m->get("offset")) {
       cfg_.nav.deadband = o->float_("deadband", cfg_.nav.deadband);
+      cfg_.nav.left_deadband = o->float_("left_deadband", cfg_.nav.left_deadband);
       cfg_.nav.strong = o->float_("strong", cfg_.nav.strong);
       cfg_.nav.veer_exit_ratio = o->float_("exit_ratio", cfg_.nav.veer_exit_ratio);
     }
+    if (auto t = m->get("temporal")) {
+      cfg_.nav.evidence_obs = t->int_("evidence_obs", cfg_.nav.evidence_obs);
+      cfg_.nav.median_window = t->int_("median_window", cfg_.nav.median_window);
+      cfg_.nav.trust_hold_ms = t->int_("trust_hold_ms", cfg_.nav.trust_hold_ms);
+      cfg_.nav.obs_jump_max = t->float_("jump_max", cfg_.nav.obs_jump_max);
+      cfg_.nav.obs_drop_ratio = t->float_("drop_ratio", cfg_.nav.obs_drop_ratio);
+      cfg_.nav.prompt_blocked_obs =
+          t->int_("prompt_blocked_obs", cfg_.nav.prompt_blocked_obs);
+      cfg_.nav.prompt_slow_obs = t->int_("prompt_slow_obs", cfg_.nav.prompt_slow_obs);
+    }
     if (auto h = m->get("hysteresis")) {
-      cfg_.nav.lost_enter_ms = h->int_("lost_enter_ms", cfg_.nav.lost_enter_ms);
-      cfg_.nav.lost_exit_ms = h->int_("lost_exit_ms", cfg_.nav.lost_exit_ms);
       cfg_.nav.stop_enter_ms = h->int_("stop_enter_ms", cfg_.nav.stop_enter_ms);
       cfg_.nav.stop_exit_ms = h->int_("stop_exit_ms", cfg_.nav.stop_exit_ms);
       cfg_.nav.stop_hold_ms = h->int_("stop_hold_ms", cfg_.nav.stop_hold_ms);
-      cfg_.nav.veer_prompt_blocked_ms =
-          h->int_("veer_prompt_blocked_ms", cfg_.nav.veer_prompt_blocked_ms);
-      cfg_.nav.veer_prompt_angle_ms =
-          h->int_("veer_prompt_angle_ms", cfg_.nav.veer_prompt_angle_ms);
     }
     if (auto l = m->get("line")) {
       cfg_.nav.line.anchor_cx = l->float_("anchor_cx", cfg_.nav.line.anchor_cx);
@@ -113,6 +118,13 @@ bool Pipeline::load_yaml(const std::string& path, std::string* err) {
       cfg_.nav.line.min_reach_y = l->float_("min_reach_y", cfg_.nav.line.min_reach_y);
       cfg_.nav.line.ema_alpha = l->float_("ema_alpha", cfg_.nav.line.ema_alpha);
       cfg_.nav.line.fail_tol = l->float_("fail_tol", cfg_.nav.line.fail_tol);
+      cfg_.nav.line.max_fail_run = l->int_("max_fail_run", cfg_.nav.line.max_fail_run);
+      cfg_.nav.line.min_anchor_width =
+          l->float_("min_anchor_width", cfg_.nav.line.min_anchor_width);
+      cfg_.nav.line.min_overlap_frac =
+          l->float_("min_overlap_frac", cfg_.nav.line.min_overlap_frac);
+      cfg_.nav.line.min_region_frac =
+          l->float_("min_region_frac", cfg_.nav.line.min_region_frac);
       cfg_.nav.line.angle_min_offset =
           l->float_("angle_min_offset", cfg_.nav.line.angle_min_offset);
     }
@@ -120,13 +132,17 @@ bool Pipeline::load_yaml(const std::string& path, std::string* err) {
       cfg_.nav.event_min_interval_ms = a->int_("min_interval_ms", cfg_.nav.event_min_interval_ms);
       cfg_.nav.stop_repeat_ms = a->int_("stop_repeat_ms", cfg_.nav.stop_repeat_ms);
       cfg_.nav.straight_repeat_ms = a->int_("straight_repeat_ms", cfg_.nav.straight_repeat_ms);
-      cfg_.nav.invalid_warn_ms = a->int_("invalid_warn_ms", cfg_.nav.invalid_warn_ms);
     }
     cfg_.nav.stop_dist_m = m->float_("stop_dist_m", cfg_.nav.stop_dist_m);
     cfg_.nav.stop_block = m->float_("stop_block", cfg_.nav.stop_block);
     cfg_.nav.obstacle_side_thresh =
         m->float_("obstacle_side_thresh", cfg_.nav.obstacle_side_thresh);
     cfg_.nav.max_result_age_ms = m->int_("max_result_age_ms", cfg_.nav.max_result_age_ms);
+    cfg_.nav.seg_min_margin = m->float_("seg_min_margin", cfg_.nav.seg_min_margin);
+    cfg_.nav.depth_sync_max_ms =
+        m->int_("depth_sync_max_ms", cfg_.nav.depth_sync_max_ms);
+    cfg_.nav.det_max_age_ms = m->int_("det_max_age_ms", cfg_.nav.det_max_age_ms);
+    cfg_.nav.det_pair_wait_ms = m->int_("det_pair_wait_ms", cfg_.nav.det_pair_wait_ms);
   }
   if (auto list = root->get("models")) {
     cfg_.models.clear();
@@ -154,6 +170,9 @@ bool Pipeline::load_yaml(const std::string& path, std::string* err) {
         c.reserved_core = n->int_("core", -1);
       }
       c.conf = item->float_("conf", 0.25f);
+      c.nms = item->int_("nms", c.nms);
+      c.iou = item->float_("iou", c.iou);
+      c.topk = item->int_("topk", c.topk);
       c.every_n = item->int_("every_n", c.every_n);
       if (auto cl = item->get("classes"))
         for (auto& n : cl->list) c.classes.push_back(n->scalar);
@@ -233,9 +252,9 @@ bool Pipeline::setup(std::string* err) {
     } else {
       flow_.reset();
     }
-    LOGI("[nav] 开启: model=%s path_class=%d rows=%.2f~%.2f deadband=%.3f strong=%.3f\n",
+    LOGI("[nav] 开启: model=%s path_class=%d rows=%.2f~%.2f deadband=%.3f left_deadband=%.3f strong=%.3f\n",
          cfg_.nav.model.c_str(), cfg_.nav.path_class, cfg_.nav.row_top, cfg_.nav.row_bottom,
-         cfg_.nav.deadband, cfg_.nav.strong);
+         cfg_.nav.deadband, cfg_.nav.left_deadband, cfg_.nav.strong);
   }
 
   // 导航提示音:事件驱动,文件缺失/aplay 失败只降级为无声,不影响管线
@@ -292,15 +311,7 @@ bool Pipeline::setup(std::string* err) {
     subs_.push_back(disp_.add(s->cfg.name, s->cfg.id, s->cfg.kind, pol));
   }
 
-  // monitor rings: 每类执行器一个
-  ring_rga_ = mon_.make_ring(2048);
-  ring_npu_ = mon_.make_ring(2048);
-  ring_post_ = mon_.make_ring(2048);
-  // 重新构造执行器(它们在构造时没拿到 ring)
-  // 简化:直接用成员 ring 指针,构造函数传的是 nullptr —— 改为 setup 时赋值
-  rga_.ring_ = ring_rga_;
-  npu_.ring_ = ring_npu_;
-  post_.ring_ = ring_post_;
+  // monitor rings 由各执行器 start() 为每个 worker 各建一条(确实单生产者)
 
   q_npu_.clear();
   std::map<uint32_t, BoundedQueue<sched::NpuJob>*> npu_qs;
@@ -363,22 +374,35 @@ int Pipeline::run() {
 // depth 推理慢(every_n 触发),按"采集时间差"判过期而不是帧号差 ——
 // 丢帧/变速时帧号差不可比。深度图与检测框来自不同帧,双向都要卡:
 // 太旧(画面已转走)或太新(深度跑在检测之前)都不可信,直接放弃测距。
-static void annotate_depth(JoinedFrame& draw, int64_t max_age_ns) {
+static void clear_det_dists(JoinedFrame& draw) {
+  for (auto& kv : draw.by_model) {
+    Result& r = kv.second;
+    if (!r.ok || r.kind == ModelKind::Depth || r.kind == ModelKind::Segmentation) continue;
+    for (auto& d : r.data.dets) d.dist = -1.f;
+  }
+}
+
+static void annotate_depth(JoinedFrame& draw, int64_t max_ns, int64_t now_ns, bool recompute) {
   const Result* dep = nullptr;
   for (auto& kv : draw.by_model)
     if (kv.second.kind == ModelKind::Depth && kv.second.ok && !kv.second.data.depth.empty()) {
       dep = &kv.second;
       break;
     }
-  if (!dep) return;
+  const bool dep_fresh =
+      dep && depth_pair_fresh(dep->t_capture_ns, dep->t_capture_ns, now_ns, max_ns);
+  if (!dep_fresh) {
+    // 深度缺失/过期:清空所有旧距离,禁止旧值跨帧残留(即使没有新模型结果)
+    clear_det_dists(draw);
+    return;
+  }
+  if (!recompute) return;  // 无新结果且深度仍新鲜:沿用上次已标注距离
+  clear_det_dists(draw);
   const DepthView dv{dep->data.depth.data(), dep->data.depth_w, dep->data.depth_h, dep->data.lb};
   for (auto& kv : draw.by_model) {
     Result& r = kv.second;
     if (&r == dep || !r.ok) continue;
-    const int64_t age = r.t_capture_ns - dep->t_capture_ns;
-    if (r.t_capture_ns > 0 && dep->t_capture_ns > 0 &&
-        (age > max_age_ns || age < -max_age_ns))
-      continue;
+    if (!depth_pair_fresh(r.t_capture_ns, dep->t_capture_ns, now_ns, max_ns)) continue;
     for (auto& d : r.data.dets) d.dist = box_depth_meters(dv, d.x1, d.y1, d.x2, d.y2);
   }
 }
@@ -394,11 +418,8 @@ void Pipeline::decode_loop() {
   const double src_fps = src_ && src_->fps() > 1 ? src_->fps() : 30.0;
   const std::chrono::nanoseconds frame_dt{(long long)(1e9 / src_fps)};
   auto next_slot = std::chrono::steady_clock::now();
-  // 深度测距的时间差预算:3 个 depth 周期(过旧/过新都放弃测距,不给 STOP 喂脏距离)
-  int depth_every_n = 1;
-  for (auto& s : sessions_)
-    if (s->cfg.kind == ModelKind::Depth) depth_every_n = s->cfg.every_n > 0 ? s->cfg.every_n : 1;
-  const int64_t depth_max_age_ns = (int64_t)(3.0 * depth_every_n / src_fps * 1e9);
+  // 深度测距的时间窗:可配(默认 700ms,覆盖 depth p95~510ms),过期/错配即未知
+  const int64_t depth_sync_ns = (int64_t)std::max(1, cfg_.nav.depth_sync_max_ms) * 1000000LL;
   while (running_.load()) {
     if (cfg_.ext_stop && *cfg_.ext_stop != 0) {
       LOGI("[pipeline] 收到停止信号,收尾...\n");
@@ -426,18 +447,22 @@ void Pipeline::decode_loop() {
     // 聚合快照:出图或 nav 任一开启都需要
     bool changed = false;
     if (want_out || cfg_.nav.enable) changed = agg_.latest_if_newer(last_ver, draw);
-    if (changed) annotate_depth(draw, depth_max_age_ns);  // 框内最近深度面 -> Det::dist(米)
+    // 深度距离每帧检查过期(旧距离不得残留);只有 changed 帧才重算框内深度
+    if (want_out || cfg_.nav.enable)
+      annotate_depth(draw, depth_sync_ns, now_ns(), changed);
     if (cfg_.nav.enable) {
       NavEvent ev;
       if (nav_.update(draw, src_->width(), src_->height(), now_ns() / 1000, &ev, changed)) {
         if (ev.dist_m >= 0.f)
-          LOGI("[nav] %s (state=%s side=%s offset=%+.3f urg=%s dist=%.1fm frame=%lld)\n",
+          LOGI("[nav] %s (state=%s side=%s offset=%+.3f urg=%s reason=%s dist=%.1fm frame=%lld)\n",
                nav_event_text(ev), nav_state_name(ev.state), nav_side_name(ev.side),
-               ev.offset_norm, nav_urgency_name(ev.urgency), ev.dist_m, (long long)ev.frame_seq);
+               ev.offset_norm, nav_urgency_name(ev.urgency), nav_prompt_reason_name(ev.reason),
+               ev.dist_m, (long long)ev.frame_seq);
         else
-          LOGI("[nav] %s (state=%s side=%s offset=%+.3f urg=%s frame=%lld)\n",
+          LOGI("[nav] %s (state=%s side=%s offset=%+.3f urg=%s reason=%s frame=%lld)\n",
                nav_event_text(ev), nav_state_name(ev.state), nav_side_name(ev.side),
-               ev.offset_norm, nav_urgency_name(ev.urgency), (long long)ev.frame_seq);
+               ev.offset_norm, nav_urgency_name(ev.urgency), nav_prompt_reason_name(ev.reason),
+               (long long)ev.frame_seq);
         if (ev.state == NavState::Stop) {
           const NavPerception& np = nav_.perception();
           for (int i = 0; i < np.obstacle_count; ++i) {
@@ -495,7 +520,7 @@ void Pipeline::decode_loop() {
         ind.state = st;
         const NavPerception& np = nav_.perception();
         ind.offset = np.offset_norm;  // EMA 目标派生偏移(判定与显示同源)
-        ind.deadband = cfg_.nav.deadband;
+        ind.deadband = cfg_.nav.deadband_for(np.offset_norm);
         ind.strong = cfg_.nav.strong;
         ind.point_valid = np.point_valid;
         ind.point_x = np.point_x;
@@ -517,24 +542,45 @@ void Pipeline::decode_loop() {
           const NavObstacle* b = nullptr;
           for (int i = 0; i < np.obstacle_count; ++i) {
             const NavObstacle& o = np.obstacles[i];
-            if (o.dist_m < 0.f || o.dist_m > cfg_.nav.stop_dist_m) continue;
-            if (o.side != NavSide::Center &&
-                !(cfg_.nav.stop_block > 0.f && o.block_ratio >= cfg_.nav.stop_block))
-              continue;
-            if (!b || o.dist_m < b->dist_m) b = &o;
+            const bool wide = cfg_.nav.stop_block > 0.f && o.block_ratio >= cfg_.nav.stop_block;
+            if (o.dist_m < 0.f) {
+              if (!wide) continue;
+            } else {
+              if (o.dist_m > cfg_.nav.stop_dist_m) continue;
+              if (o.side != NavSide::Center && !wide) continue;
+            }
+            if (!b || (o.dist_m >= 0.f && o.dist_m < b->dist_m)) b = &o;
           }
-          if (b)
-            snprintf(l0, sizeof l0, "停止 dist=%.1fm blk=%.2f cx=%.2f cls=%d", b->dist_m,
+          if (b) {
+            snprintf(l0, sizeof l0, "停止 dist=%s blk=%.2f cx=%.2f cls=%d",
+                     b->dist_m >= 0.f ? std::to_string(b->dist_m).c_str() : "unknown",
                      b->block_ratio, b->cx_norm, b->cls);
-          else
+          } else if (np.prompt_reason == PromptReason::Shallow) {
+            snprintf(l0, sizeof l0, "停止(区域过浅方向不明)");
+          } else if (np.prompt_reason == PromptReason::Truncated) {
+            snprintf(l0, sizeof l0, "停止(廊道截断方向不明)");
+          } else if (np.prompt_reason == PromptReason::Blocked) {
+            snprintf(l0, sizeof l0, "停止(廊道被障碍截断)");
+          } else {
             snprintf(l0, sizeof l0, "停止(深度宽限窗内)");  // hold 窗:障碍读数暂缺
+          }
         } else if (st == NavState::CorridorLost) {
-          snprintf(l0, sizeof l0, "无盲道(k-of-n 失败)");
+          snprintf(l0, sizeof l0, "无盲道/区域不足，请停止");
         } else if (st == NavState::SensorWarn) {
-          snprintf(l0, sizeof l0, "感知异常(seg>%dms)", cfg_.nav.max_result_age_ms);
+          if (np.fault == NavFaultReason::LowMargin || !np.margin_ok)
+            snprintf(l0, sizeof l0, "感知异常/低置信 margin=%.0f cells=%d",
+                     np.seg_margin_mean, np.seg_margin_cells);
+          else if (np.fault == NavFaultReason::Outlier)
+            snprintf(l0, sizeof l0, "感知异常/观测跳变持续");
+          else if (np.fault == NavFaultReason::SegStale || !np.fresh_ok)
+            snprintf(l0, sizeof l0, "感知异常/seg过期 age=%dms", np.seg_age_ms);
+          else if (np.fault == NavFaultReason::DetStale || !np.det_ok)
+            snprintf(l0, sizeof l0, "感知异常/det结果过期");
+          else
+            snprintf(l0, sizeof l0, "感知异常/结果不可用");
         } else if (st == NavState::Straight) {
           snprintf(l0, sizeof l0, "直行 |off|=%.3f < db %.3f", std::fabs(off),
-                   cfg_.nav.deadband);
+                   cfg_.nav.deadband_for(off));
         } else if (np.prompt_reason == PromptReason::Blocked ||
                    np.prompt_reason == PromptReason::Truncated) {
           // 强制偏移路径:廊道截断(撞 det 障碍或离开锁定区域),绕过死区
@@ -552,23 +598,38 @@ void Pipeline::decode_loop() {
         } else {
           // 普通判定路径。注意施密特滞回:状态已处于偏移时,offset 在
           // [exit_ratio*db, db) 区间仍保持偏移——此时写"保持",不写 >= db
-          if (std::fabs(off) < cfg_.nav.deadband)
+          const float db = cfg_.nav.deadband_for(off);
+          if (std::fabs(off) < db)
             snprintf(l0, sizeof l0, "%s off=%+.3f 保持(退出<%.3f)",
                      st == NavState::VeerLeft ? "偏左" : "偏右", off,
-                     cfg_.nav.deadband * cfg_.nav.veer_exit_ratio);
+                     db * cfg_.nav.veer_exit_ratio);
           else
             snprintf(l0, sizeof l0, "%s off=%+.3f >= db %.3f",
-                     st == NavState::VeerLeft ? "偏左" : "偏右", off, cfg_.nav.deadband);
+                     st == NavState::VeerLeft ? "偏左" : "偏右", off, db);
+        }
+        if (np.coasting) {
+          const size_t used = std::strlen(l0);
+          if (used + 16 < sizeof l0)
+            snprintf(l0 + used, sizeof l0 - used, " [容错:%s]",
+                     nav_fault_reason_name(np.fault));
         }
         snprintf(l1, sizeof l1, "f=%ld", (long)keep.seq());
         nav_info = std::string(l0) + "\n" + l1;
       }
-      // seg 调色板只在 seg 结果换了新帧时重写
+      // seg 调色板:nav 开启时只跟随「导航接受的 seg 帧」,坏帧/coasting 冻结上一接受画布;
+      // nav 关闭时保持按最新 seg 帧刷新
       bool seg_new = false;
+      const long acc_seq = cfg_.nav.enable ? nav_.accepted_seg_seq() : -1;
       for (auto& kv : draw.by_model) {
         if (kv.second.kind != ModelKind::Segmentation) continue;
         auto it = sent_seg_seq.find(kv.first);
-        if (it == sent_seg_seq.end() || it->second != kv.second.frame_seq) {
+        if (cfg_.nav.enable) {
+          if (acc_seq >= 0 && kv.second.frame_seq == acc_seq &&
+              (it == sent_seg_seq.end() || it->second != (long)acc_seq)) {
+            seg_new = true;
+            sent_seg_seq[kv.first] = (long)acc_seq;
+          }
+        } else if (it == sent_seg_seq.end() || it->second != kv.second.frame_seq) {
           seg_new = true;
           sent_seg_seq[kv.first] = kv.second.frame_seq;
         }
@@ -585,6 +646,8 @@ void Pipeline::decode_loop() {
       job.j = snap;
       job.redraw = changed;
       job.seg_new = seg_new;
+      job.seg_hide = cfg_.nav.enable && nav_.display_state() == NavState::CorridorLost &&
+                     !nav_.coasting();
       job.nav_text = std::move(nav_text);
       job.nav_info = std::move(nav_info);
       job.ind = ind;
@@ -708,6 +771,13 @@ void Pipeline::track_loop() {
 void Pipeline::stop() {
   running_ = false;
   disp_.stop_all();
+  // 先唤醒解码线程可能阻塞的队列(sink 满/编码卡死),再 join decode;
+  // BoundedQueue::stop 仍允许 pop 排空已入队任务,不丢正常尾帧。
+  q_sink_.stop();
+  q_flow_.stop();
+  if (decode_th_.joinable()) decode_th_.join();
+  if (sink_th_.joinable()) sink_th_.join();
+  if (flow_th_.joinable()) flow_th_.join();
   rga_.stop();
   npu_.stop();
   post_.stop();
@@ -717,11 +787,6 @@ void Pipeline::stop() {
   }
   mon_.stop();
   alert_.close();
-  if (decode_th_.joinable()) decode_th_.join();
-  q_sink_.stop();
-  if (sink_th_.joinable()) sink_th_.join();
-  q_flow_.stop();
-  if (flow_th_.joinable()) flow_th_.join();
 }
 
 // 光流诊断线程:金字塔 LK 在这里跑,结果只打日志(逐帧 [flw] + 每秒 [flow] 耗时统计),
@@ -760,6 +825,6 @@ void Pipeline::sink_loop() {
     rga_sink_.set_nav_text(job.nav_text);
     rga_sink_.set_nav_info(job.nav_info);
     rga_sink_.set_nav_indicator(job.ind);
-    rga_sink_.write(job.frame, *job.j, job.redraw, job.seg_new);
+    rga_sink_.write(job.frame, *job.j, job.redraw, job.seg_new, job.seg_hide);
   }
 }

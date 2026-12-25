@@ -1,7 +1,10 @@
 #include "seg_post.h"
 
 #include <cstring>
+#include <vector>
 #include "half.h"
+#include <algorithm>
+#include <cmath>
 
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
@@ -183,4 +186,70 @@ bool SegPost::setup(const TensorMeta& m, int in_w, int in_h, std::string* err) {
 
 void SegPost::run(const QTensor& t, uint8_t* mask, SegImpl impl) const {
   argmax_channels(t, nc_, h_, w_, mask, impl);
+}
+
+void SegPost::run_with_margin(const QTensor& t, uint8_t* mask, uint8_t* margin, int stride,
+                              SegImpl impl) const {
+  run(t, mask, impl);
+  if (!margin) return;
+  const int st = std::max(1, stride);
+  const int gw = margin_grid_dim(w_, st), gh = margin_grid_dim(h_, st);
+  const int n = gw * gh;
+  const int ws = t.w_stride ? t.w_stride : t.w;
+  const size_t plane = (size_t)t.h * ws;
+  constexpr float kMarginGain = 64.f;  // logit margin -> uint8, >=4 logits 饱和
+  // 通道外/采样行内遍历(顺序读 logits 行,避免逐点跨 400KB channel plane 随机读)
+  if (t.dtype == DType::I8) {
+    thread_local std::vector<int16_t> best, second;
+    best.assign((size_t)n, -32768);
+    second.assign((size_t)n, -32768);
+    for (int c = 0; c < nc_; ++c) {
+      const int8_t* plane_p = t.data + c * plane;
+      for (int gy = 0; gy < gh; ++gy) {
+        const int y = std::min(h_ - 1, gy * st);
+        const int8_t* row = plane_p + (size_t)y * ws;
+        int16_t* b = best.data() + (size_t)gy * gw;
+        int16_t* s = second.data() + (size_t)gy * gw;
+        for (int gx = 0; gx < gw; ++gx) {
+          const int x = std::min(w_ - 1, gx * st);
+          const int16_t v = row[x];
+          if (v > b[gx]) { s[gx] = b[gx]; b[gx] = v; }
+          else if (v > s[gx]) s[gx] = v;
+        }
+      }
+    }
+    for (int i = 0; i < n; ++i) {
+      float v = (float)(best[i] - second[i]) * t.scale * kMarginGain;
+      if (v < 0.f) v = 0.f;
+      if (v > 255.f) v = 255.f;
+      margin[i] = (uint8_t)std::lround(v);
+    }
+    return;
+  }
+  thread_local std::vector<float> bestf, secondf;
+  bestf.assign((size_t)n, -1e30f);
+  secondf.assign((size_t)n, -1e30f);
+  const bool f16 = t.dtype == DType::F16;
+  for (int c = 0; c < nc_; ++c) {
+    const uint16_t* base16 = reinterpret_cast<const uint16_t*>(t.data) + c * plane;
+    const float* base32 = reinterpret_cast<const float*>(t.data) + c * plane;
+    for (int gy = 0; gy < gh; ++gy) {
+      const int y = std::min(h_ - 1, gy * st);
+      const size_t row_off = (size_t)y * ws;
+      float* b = bestf.data() + (size_t)gy * gw;
+      float* s = secondf.data() + (size_t)gy * gw;
+      for (int gx = 0; gx < gw; ++gx) {
+        const int x = std::min(w_ - 1, gx * st);
+        const float v = f16 ? half_to_float(base16[row_off + x]) : base32[row_off + x];
+        if (v > b[gx]) { s[gx] = b[gx]; b[gx] = v; }
+        else if (v > s[gx]) s[gx] = v;
+      }
+    }
+  }
+  for (int i = 0; i < n; ++i) {
+    float v = (bestf[i] - secondf[i]) * kMarginGain;
+    if (v < 0.f) v = 0.f;
+    if (v > 255.f) v = 255.f;
+    margin[i] = (uint8_t)std::lround(v);
+  }
 }

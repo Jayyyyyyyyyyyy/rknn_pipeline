@@ -16,6 +16,7 @@
 #include "nav_types.h"
 #include "obstacle.h"
 #include "region.h"
+#include "seg_quality.h"
 #include "target_ema.h"
 
 #define CHECK(cond) do { if (!(cond)) { std::fprintf(stderr, "FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond); std::exit(1); } } while (0)
@@ -267,6 +268,8 @@ static void test_region_lock() {
   auto v = id_view(m, 200, 200);
   auto rl = nav_lock_region(v, 1, a, &region, &stack);
   CHECK(rl.found && rl.overlap_px > 0);
+  CHECK(rl.anchor_px > 0 && rl.overlap_px <= rl.anchor_px);
+  CHECK(rl.region_px > 0);
   CHECK(region[(size_t)150 * 200 + 100] == 1);  // 主区域被锁定
   CHECK(region[(size_t)150 * 200 + 20] == 0);   // 孤立区域不锁
 
@@ -400,6 +403,7 @@ static NavPerception perc(int64_t t_us, float offset, bool corridor = true) {
   NavPerception p;
   p.valid = true;
   p.t_us = t_us;
+  p.frame_seq = t_us / 33333;  // 模拟每个 seg 周期一个新观测序号
   p.corridor_found = corridor;
   p.offset_norm = corridor ? offset : 0.f;
   return p;
@@ -418,8 +422,8 @@ static NavConfig base_cfg() {
   NavConfig c;
   c.event_min_interval_ms = 0;  // 单测默认关全局节流,单独用例覆盖
   c.straight_repeat_ms = 0;     // 单测默认关直行周期播报,单独用例覆盖
-  c.veer_prompt_blocked_ms = 0; // 单测默认强制偏移即时触发,双档计时单独用例覆盖
-  c.veer_prompt_angle_ms = 0;
+  c.prompt_blocked_obs = 1;     // 单测默认强制偏移即时(1 个新观测);证据计数单独用例覆盖
+  c.prompt_slow_obs = 1;
   return c;
 }
 
@@ -443,12 +447,129 @@ static void test_decision_offset_prompt() {
     CHECK(ev.state == NavState::VeerLeft && ev.side == NavSide::Left);
   }
   {
-    // 区域正前方被截断(偏移方向不明):不强制,回到死区仲裁(由 STOP 兜底)
+    // 区域正前方被截断(偏移方向不明):fail-closed,必须 STOP,绝不回 Straight
     NavDecision d(c);
     NavPerception p = perc(0, 0.f);
     p.prompt_reason = PromptReason::Truncated;
-    CHECK(!d.update(p, &ev));
+    CHECK(d.update(p, &ev));
+    CHECK(ev.state == NavState::Stop && ev.urgency == NavUrgency::Critical);
+    CHECK(ev.reason == PromptReason::Truncated);
+    CHECK(d.state() == NavState::Stop);
   }
+}
+
+// ── 21) 安全 fail-closed:Blocked/Truncated/Shallow 小偏移不得退回 Straight ──
+static void test_decision_prompt_fail_closed() {
+  const PromptReason reasons[] = {PromptReason::Blocked, PromptReason::Truncated,
+                                  PromptReason::Shallow};
+  for (PromptReason reason : reasons) {
+    NavConfig c = base_cfg();
+    NavDecision d(c);
+    NavEvent ev;
+    NavPerception p = perc(0, 0.001f);  // 方向不可判别(<0.005)
+    p.prompt_reason = reason;
+    CHECK(d.update(p, &ev));
+    CHECK(ev.state == NavState::Stop);
+    CHECK(ev.urgency == NavUrgency::Critical);
+    CHECK(ev.reason == reason);
+    CHECK(d.state() == NavState::Stop);
+  }
+}
+
+// ── 22) 几何质量门失败:立即进入非前进状态,不等 lost_enter_ms;安全横幅非空 ──
+static void test_decision_geometry_bad() {
+  NavConfig c = base_cfg();
+  NavDecision d(c);
+  NavEvent ev;
+  for (int i = 0; i < 5; ++i) d.update(perc(i * 33333, 0.f), &ev);
+  CHECK(d.state() == NavState::Straight);
+
+  NavPerception p = perc(1000000, 0.f);
+  p.geometry_ok = false;  // NavStage 信任确认后的区域质量失败
+  CHECK(d.update(p, &ev));
+  CHECK(ev.state == NavState::CorridorLost);
+  CHECK(ev.urgency == NavUrgency::Warn);
+  CHECK(d.state() == NavState::CorridorLost);
+  CHECK(std::strlen(nav_banner_text_zh(NavState::CorridorLost)) > 0);
+  CHECK(std::strlen(nav_banner_text_zh(NavState::SensorWarn)) > 0);
+  CHECK(std::strlen(nav_banner_text(NavState::SensorWarn)) > 0);
+
+  // 恢复由 NavStage 连续好观测确认后直接回正常,decision 不再加固定滞回
+  NavPerception q = perc(1033333, 0.f);
+  CHECK(d.update(q, &ev));
+  CHECK(ev.state == NavState::Straight);
+  CHECK(d.state() == NavState::Straight);
+}
+
+// ── 23) 区域质量门:极小碎片/小宽度/低交叠/小面积均拒绝 ──
+static void test_region_quality_gate() {
+  RegionLock rl;
+  rl.found = true;
+  rl.anchor_px = 400;
+  rl.overlap_px = 100;  // 0.25
+  rl.region_px = 5000;  // 0.05 (100x100 mask)
+  CorridorResult c;
+  c.found = true;
+  c.anchor_lo = 0.4f;
+  c.anchor_hi = 0.6f;  // width 0.2
+  auto q = nav_check_region_quality(rl, c, 100, 100, 0.06f, 0.04f, 0.01f);
+  CHECK(q.ok && near(q.overlap_frac, 0.25f) && near(q.region_frac, 0.5f));
+
+  auto tiny_w = c;
+  tiny_w.anchor_lo = 0.48f;
+  tiny_w.anchor_hi = 0.52f;  // 0.04 < 0.06
+  CHECK(!nav_check_region_quality(rl, tiny_w, 100, 100, 0.06f, 0.04f, 0.01f).ok);
+
+  RegionLock low_ov = rl;
+  low_ov.overlap_px = 10;  // 0.025 < 0.04
+  CHECK(!nav_check_region_quality(low_ov, c, 100, 100, 0.06f, 0.04f, 0.01f).ok);
+
+  RegionLock tiny_reg = rl;
+  tiny_reg.region_px = 50;  // 0.005 < 0.01
+  CHECK(!nav_check_region_quality(tiny_reg, c, 100, 100, 0.06f, 0.04f, 0.01f).ok);
+
+  RegionLock not_found;
+  CHECK(!nav_check_region_quality(not_found, c, 100, 100, 0.06f, 0.04f, 0.01f).ok);
+  CorridorResult no_c;
+  CHECK(!nav_check_region_quality(rl, no_c, 100, 100, 0.06f, 0.04f, 0.01f).ok);
+}
+
+// ── 24) 走廊断口:连续失败采样点必须截断,不能被 fail_tol 掩盖 ──
+static void test_line_check_consecutive_gap() {
+  NavLineParams p;
+  p.band_half = 0.03f;
+  p.stride_rows = 2;
+  p.fail_ratio_tol = 0.15f;
+  p.max_fail_run = 1;
+  std::vector<uint8_t> m(200 * 200, 2);
+  fill_rect(m, 200, 80, 100, 120, 199, 1);
+  // 挖掉 rows 134..139 -> stride=2 采到 134,136,138 连续 3 个采样点失败
+  fill_rect(m, 200, 99, 134, 101, 139, 2);
+  auto v = id_view(m, 200, 200);
+  auto r = nav_line_check(v, {}, 1, 0.5f, 1.0f, 0.5f, 0.6f, p);
+  CHECK(!r.connected && !r.ok);
+  CHECK(r.rows_fail <= p.fail_ratio_tol * r.rows_total);  // 总占比仍 <=15%
+  CHECK(r.max_fail_run_seen >= 2);
+  p.max_fail_run = 3;  // 放宽连续上限后才通过(验证是连续判据生效)
+  auto r2 = nav_line_check(v, {}, 1, 0.5f, 1.0f, 0.5f, 0.6f, p);
+  CHECK(r2.connected);
+}
+
+// ── 24b) 分割置信质量:只统计锁定区域内采样点;缺失/低 margin 返回 -1/低值 ──
+static void test_seg_margin_quality() {
+  std::vector<uint8_t> mask(8 * 8, 1);
+  auto v = id_view(mask, 8, 8);
+  std::vector<uint8_t> region(8 * 8, 0);
+  fill_rect(region, 8, 0, 0, 3, 3, 1);  // 只覆盖网格左上 2x2 点(stride=4 => x0,4,y0,4)
+  const int gw = 2, gh = 2;
+  std::vector<uint8_t> margin = {200, 100, 80, 60};  // (0,0)=200, (1,0)=100,(0,1)=80,(1,1)=60
+  int cells = 0;
+  float mean = nav_seg_margin_mean(margin.data(), gw, gh, 4, v, region.data(), &cells);
+  CHECK(cells == 1 && near(mean, 200.f, 1e-3f));  // 只有 (0,0) 落在 region 内
+  fill_rect(region, 8, 0, 0, 7, 7, 1);
+  mean = nav_seg_margin_mean(margin.data(), gw, gh, 4, v, region.data(), &cells);
+  CHECK(cells == 4 && near(mean, 110.f, 1e-3f));
+  CHECK(nav_seg_margin_mean(nullptr, gw, gh, 4, v, region.data(), &cells) < 0.f);
 }
 
 // ── 20c) 锚点右移标定:anchor_cx≠0.5 时 off 与角度顶点整体平移(安装偏置;
@@ -495,49 +616,48 @@ static void test_decision_exit_ratio() {
   CHECK(got && e.state == NavState::Straight);
 }
 
-// ── 双档强制偏移计时:Blocked 300ms 快档 / Angle 600ms 慢档;退出即时 ──
+// ── 强制偏移证据:Blocked 2 个新观测 / Angle 等 3 个新观测;退出即时 ──
 static void test_decision_prompt_tiers() {
   NavConfig c = base_cfg();
-  c.veer_prompt_blocked_ms = 300;
-  c.veer_prompt_angle_ms = 600;
+  c.prompt_blocked_obs = 2;
+  c.prompt_slow_obs = 3;
   NavEvent e;
-  // Angle 慢档:600ms 前不播,>=600ms 播 VeerRight(off 在死区内,只有强制路径能触发)
+  // Angle 慢档:3 个新观测才播 VeerRight(off 在死区内,只有强制路径能触发)
   {
     NavDecision d(c);
     int64_t t = 0;
     bool got = false;
-    for (int i = 0; i < 40 && !got; ++i, t += 33333) {
+    int obs_at_emit = 0;
+    for (int i = 0; i < 10 && !got; ++i, t += 33333) {
       auto p = perc(t, 0.02f);
       p.prompt_reason = PromptReason::Angle;
       got = d.update(p, &e);
       if (got) {
-        CHECK(t >= 600000);
+        obs_at_emit = d.prompt_obs();
         CHECK(e.state == NavState::VeerRight && e.urgency == NavUrgency::Warn);
       }
     }
-    CHECK(got);
+    CHECK(got && obs_at_emit == 3);
   }
-  // Blocked 快档:>=300ms 即播(障碍截断安全相关,不等慢档)
+  // Blocked 快档:2 个新观测即播
   {
     NavDecision d(c);
     int64_t t = 0;
     bool got = false;
-    for (int i = 0; i < 40 && !got; ++i, t += 33333) {
+    int obs_at_emit = 0;
+    for (int i = 0; i < 10 && !got; ++i, t += 33333) {
       auto p = perc(t, 0.01f);
       p.prompt_reason = PromptReason::Blocked;
       got = d.update(p, &e);
-      if (got) {
-        CHECK(t >= 300000 && t < 600000);
-        CHECK(e.state == NavState::VeerRight);
-      }
+      if (got) obs_at_emit = d.prompt_obs();
     }
-    CHECK(got);
+    CHECK(got && obs_at_emit == 2 && e.state == NavState::VeerRight);
   }
-  // 退出即时:reason 消失马上交回正常仲裁(死区内小偏移 -> 直行)
+  // 退出即时:reason 消失后下一个新观测马上交回正常仲裁(死区内小偏移 -> 直行)
   {
     NavDecision d(c);
     int64_t t = 0;
-    for (int i = 0; i < 30; ++i, t += 33333) {
+    for (int i = 0; i < 6; ++i, t += 33333) {
       auto p = perc(t, 0.02f);
       p.prompt_reason = PromptReason::Angle;
       d.update(p, &e);
@@ -580,39 +700,22 @@ static void test_decision_levels() {
   }
 }
 
-// ── 8) 走廊丢失滞回:500ms 才报丢失;恢复 300ms 才解除 ──
+// ── 8) 走廊丢失:NavStage 确认后 decision 立即进 CorridorLost;确认恢复即回正常 ──
 static void test_decision_lost_hysteresis() {
   NavConfig c = base_cfg();
-  c.lost_enter_ms = 500;
-  c.lost_exit_ms = 300;
   NavDecision d(c);
   NavEvent e;
   int64_t t = 0;
   for (int i = 0; i < 10; ++i, t += 33333) CHECK(!d.update(perc(t, 0.f), &e));
 
-  const int64_t lost_start = t;
-  bool got = false;
-  for (int i = 0; i < 40 && !got; ++i, t += 33333) {
-    got = d.update(perc(t, 0.f, false), &e);
-    if (got) {
-      CHECK(t - lost_start >= 500000);
-      CHECK(e.state == NavState::CorridorLost && e.urgency == NavUrgency::Warn);
-    }
-  }
-  CHECK(got);
+  CHECK(d.update(perc(t, 0.f, false), &e));
+  CHECK(e.state == NavState::CorridorLost && e.urgency == NavUrgency::Warn);
+  CHECK(d.state() == NavState::CorridorLost);
 
-  const int64_t found_start = t;
-  bool recovered = false;
-  for (int i = 0; i < 40 && !recovered; ++i, t += 33333) {
-    if (d.update(perc(t, 0.f), &e)) {
-      recovered = true;
-      CHECK(t - found_start >= 300000);
-      CHECK(e.state == NavState::Straight);
-    } else if (t - found_start < 300000) {
-      CHECK(d.state() == NavState::CorridorLost);
-    }
-  }
-  CHECK(recovered);
+  t += 33333;
+  CHECK(d.update(perc(t, 0.f), &e));
+  CHECK(e.state == NavState::Straight);
+  CHECK(d.state() == NavState::Straight);
 }
 
 // ── 9) STOP 滞回:近距阻挡 200ms 进(CRITICAL),解除需 600ms ──
@@ -729,6 +832,19 @@ static void test_decision_stop_hold() {
     CHECK(t <= 300000);  // 若远读清零进入计时,此处会推迟 ~33ms 以上
   }
 
+  // 单帧阻挡后障碍消失:stop_hold 不得凭上次快照把进入计时拖成新 STOP
+  {
+    NavDecision d(c);
+    NavEvent e;
+    int64_t t = 0;
+    CHECK(!d.update(near_p(t), &e));
+    t += 33333;
+    for (int i = 0; i < 30; ++i, t += 33333) {
+      CHECK(!d.update(perc(t, 0.f), &e));
+      CHECK(d.state() != NavState::Stop);
+    }
+  }
+
   // 退出期:STOP 后 12 帧远读(400ms,hold 内)保持 STOP;之后才开始 600ms 退出计时
   {
     NavDecision d(c);
@@ -755,13 +871,34 @@ static void test_decision_stop_hold() {
   }
 }
 
+// ── 9b) 左偏专用阈值:left_deadband 只影响 off<0,右偏仍用 deadband ──
+static void test_decision_left_deadband() {
+  NavConfig c = base_cfg();
+  c.deadband = 0.062f;
+  c.left_deadband = 0.08f;
+  c.strong = 0.124f;
+  NavDecision d(c);
+  NavEvent e;
+  int64_t t = 0;
+  for (int i = 0; i < 10; ++i, t += 33333) d.update(perc(t, -0.070f), &e);
+  CHECK(d.state() == NavState::Straight);  // -0.070 越过旧 0.062,未到新 0.08
+  bool got = false;
+  for (int i = 0; i < 10 && !got; ++i, t += 33333) got = d.update(perc(t, -0.085f), &e);
+  CHECK(got && e.state == NavState::VeerLeft && e.side == NavSide::Left);
+  NavDecision dr(c);
+  t = 0;
+  got = false;
+  for (int i = 0; i < 10 && !got; ++i, t += 33333) got = dr.update(perc(t, 0.070f), &e);
+  CHECK(got && e.state == NavState::VeerRight && e.side == NavSide::Right);
+}
+
 // ── 10) 感知无效 2s -> 只发一次 SENSOR_WARN;恢复后回正常 ──
 static void test_decision_sensor_warn() {
   NavConfig c = base_cfg();
   NavDecision d(c);
   NavEvent e;
   int n = 0;
-  for (int i = 0; i < 80; ++i) {  // ~2.6s 无效
+  for (int i = 0; i < 80; ++i) {  // NavStage 确认故障后持续无效
     NavPerception p;
     p.valid = false;
     p.t_us = i * 33333;
@@ -771,17 +908,27 @@ static void test_decision_sensor_warn() {
     }
     CHECK(d.state() == NavState::SensorWarn);
   }
-  CHECK(n == 1);
+  CHECK(n == 1);  // 一个故障段只播一次
 
-  bool recovered = false;
-  for (int i = 0; i < 10 && !recovered; ++i) {
-    NavPerception p = perc((80 + i) * 33333, 0.f);
-    if (d.update(p, &e)) {
-      recovered = true;
-      CHECK(e.state == NavState::Straight);
-    }
-  }
-  CHECK(recovered);
+  // 恢复由 NavStage 2 好观测确认,decision 收到 valid 即回正常
+  NavPerception p = perc(80 * 33333, 0.f);
+  CHECK(d.update(p, &e));
+  CHECK(e.state == NavState::Straight);
+  CHECK(d.state() == NavState::Straight);
+}
+
+// ── 10b) 浅区方向不明 STOP:下一个接受观测恢复健康即回 Straight(无额外恢复惩罚) ──
+static void test_decision_prompt_stop_recovery() {
+  NavConfig c = base_cfg();
+  NavDecision d(c);
+  NavEvent e;
+  NavPerception p = perc(0, 0.f);
+  p.prompt_reason = PromptReason::Shallow;
+  CHECK(d.update(p, &e));
+  CHECK(e.state == NavState::Stop && e.reason == PromptReason::Shallow);
+  NavPerception q = perc(33333, 0.f);
+  CHECK(d.update(q, &e));
+  CHECK(e.state == NavState::Straight);
   CHECK(d.state() == NavState::Straight);
 }
 
@@ -853,27 +1000,24 @@ static void test_decision_no_flap() {
 static void test_decision_throttle() {
   NavConfig c = base_cfg();
   c.event_min_interval_ms = 1800;
-  c.lost_enter_ms = 500;
-  c.lost_exit_ms = 300;
   NavDecision d(c);
   NavEvent e;
   int64_t t = 0;
   for (int i = 0; i < 10; ++i, t += 33333) d.update(perc(t, 0.f), &e);
 
-  bool lost_ev = false;
-  for (int i = 0; i < 40 && !lost_ev; ++i, t += 33333) lost_ev = d.update(perc(t, 0.f, false), &e);
-  CHECK(lost_ev);
-
-  const int64_t t_emit_lost = t - 33333;
-  bool suppressed = true;
-  for (int i = 0; i < 40; ++i, t += 33333) {
-    if (d.update(perc(t, 0.f), &e)) {
-      CHECK(t - t_emit_lost >= 1800000);
-      suppressed = false;
-      break;
-    }
-  }
-  CHECK(!suppressed || d.state() == NavState::Straight);
+  CHECK(d.update(perc(t, 0.f, false), &e));
+  CHECK(e.state == NavState::CorridorLost);
+  const int64_t t_emit_lost = t;
+  t += 33333;
+  // 状态立即回 Straight,但非安全事件被 1.8s 节流,延迟补播
+  bool emitted = d.update(perc(t, 0.f), &e);
+  CHECK(!emitted);
+  CHECK(d.state() == NavState::Straight);
+  bool got = false;
+  for (int i = 0; i < 80 && !got; ++i, t += 33333) got = d.update(perc(t, 0.f), &e);
+  CHECK(got);
+  CHECK(t - t_emit_lost >= 1800000);
+  CHECK(e.state == NavState::Straight);
 }
 
 // ── 15) 直行周期播报:首个直行帧立即播,随后按 straight_repeat_ms 重播 ──
@@ -986,6 +1130,60 @@ static void test_fuse_other_region() {
   dets.push_back(mk_det(0, 150, 30, 195, 3.0f, 5));  // 停在那片区域的车
   NavObstacle obs[4];
   CHECK(nav_fuse_obstacles(v, 1, dets, c, 0.08f, obs, 4) == 0);
+}
+
+// ── 17c) 未知距离 fail-closed:中心/高占道比无距离框也要 STOP;窄侧障碍不误停 ──
+static void test_unknown_distance_blocking() {
+  NavConfig c = base_cfg();
+  NavEvent e;
+  {
+    NavDecision d(c);
+    NavPerception p = perc(0, 0.f);
+    p.obstacle_count = 1;
+    p.obstacles[0] = mk_ob(-1.f, NavSide::Center, 0.6f);  // 高占道比未知距离 -> STOP
+    bool got = false;
+    for (int i = 0; i < 30 && !got; ++i, p.t_us += 33333) got = d.update(p, &e);
+    CHECK(got && e.state == NavState::Stop && e.urgency == NavUrgency::Critical);
+    CHECK(e.dist_m < 0.f);
+  }
+  {
+    NavDecision d(c);
+    NavPerception p = perc(0, 0.f);
+    p.obstacle_count = 1;
+    p.obstacles[0] = mk_ob(-1.f, NavSide::Center, 0.3f);  // 中心但低占道:不靠深度误停
+    for (int i = 0; i < 30; ++i, p.t_us += 33333) d.update(p, &e);
+    CHECK(d.state() == NavState::Straight);
+  }
+  {
+    NavDecision d(c);
+    NavPerception p = perc(0, 0.f);
+    p.obstacle_count = 1;
+    p.obstacles[0] = mk_ob(-1.f, NavSide::Right, 0.2f);  // 非中心且低占道
+    for (int i = 0; i < 30; ++i, p.t_us += 33333) d.update(p, &e);
+    CHECK(d.state() == NavState::Straight);
+  }
+}
+
+// ── 17d) 障碍槽位:未知距离中心阻挡框不得被远处已知框挤出前 4 ──
+static void test_fuse_unknown_slot_priority() {
+  std::vector<uint8_t> m(200 * 200, 2);
+  fill_rect(m, 200, 60, 0, 140, 199, 1);
+  auto v = id_view(m, 200, 200);
+  auto c = nav_corridor_scan(v, 1, 0.5f, 1.0f, 3, 2);
+  CHECK(c.found);
+  std::vector<Det> dets;
+  dets.push_back(mk_det(80, 150, 120, 195, 5.f, 1));
+  dets.push_back(mk_det(80, 150, 120, 195, 6.f, 2));
+  dets.push_back(mk_det(80, 150, 120, 195, 7.f, 3));
+  dets.push_back(mk_det(80, 150, 120, 195, 8.f, 4));
+  dets.push_back(mk_det(80, 150, 120, 195, -1.f, 5));  // 未知距离中心框
+  NavObstacle obs[4];
+  const int n = nav_fuse_obstacles(v, 1, dets, c, 0.08f, obs, 4, 0.5f);
+  CHECK(n == 4);
+  bool found_unknown = false;
+  for (int i = 0; i < n; ++i)
+    if (obs[i].dist_m < 0.f && obs[i].side == NavSide::Center) found_unknown = true;
+  CHECK(found_unknown);
 }
 
 // ── 18) 融合 -> 决策闭环:正前方 1.2m 触发 STOP;低占道侧向障碍不触发 ──
@@ -1236,16 +1434,22 @@ int main() {
   test_corridor_connected_region();
   test_erase_det_boxes();
   test_line_check();
+  test_line_check_consecutive_gap();
   test_region_lock();
+  test_region_quality_gate();
   test_guide_select();
   test_decision_levels();
   test_decision_offset_prompt();
+  test_decision_prompt_fail_closed();
+  test_decision_geometry_bad();
   test_decision_prompt_tiers();
   test_decision_lost_hysteresis();
   test_decision_stop();
   test_decision_stop_block();
   test_decision_stop_hold();
+  test_decision_left_deadband();
   test_decision_sensor_warn();
+  test_decision_prompt_stop_recovery();
   test_decision_veer_schmitt();
   test_decision_stop_reentry();
   test_decision_no_flap();
@@ -1254,10 +1458,13 @@ int main() {
   test_row_span();
   test_fuse_obstacles();
   test_fuse_other_region();
+  test_fuse_unknown_slot_priority();
+  test_unknown_distance_blocking();
   test_fuse_stop_integration();
   test_flow_lk();
   test_angle_floor();
   test_smoother_spike();
+  test_seg_margin_quality();
   test_anchor_bias_trim();
   test_decision_exit_ratio();
   test_nav_indicator();

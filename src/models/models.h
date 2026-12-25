@@ -2,6 +2,7 @@
 // 模型会话:配置 + RknnDetector + RgaLetterbox + 后处理器 + 私有 NPU 上下文(预留 dup)。
 // 一个 ModelSession 对应配置里的一个模型;Infer worker 按 core 持有
 // 「每模型每核」的上下文(混合模式),当前先用共享 detector(单 ctx 单核也能跑)。
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -47,7 +48,13 @@ struct ModelSession {
   bool is_seg = false;
   bool is_depth = false;  // 深度图模型:无后处理,post 阶段把 FP16 输出转成厘米图
   bool ready = false;
-  std::mutex run_mu;  // 同一 ctx 不能并发 rknn_run
+
+  // NPU 输出快照(按 PostJob 所有权转移):每个任务拿到自己的 buffer,
+  // Post 读取期间下一帧 NPU 可写另一块,彻底消除 snap() 共享裸引用竞争。
+  struct SnapBuf {
+    std::vector<std::vector<uint8_t>> bufs;
+    std::vector<QTensor> qs;
+  };
 
   bool load(std::string* err) {
     det = std::make_unique<RknnDetector>();
@@ -79,50 +86,70 @@ struct ModelSession {
       if (!post.setup(det->metas, det->in_w, det->in_h, pc, err)) return false;
     }
     det->fill_input(114);
-    // 预分配输出快照
-    snap_.assign(det->outs.size(), {});
-    snap_q_.resize(det->outs.size());
+    // 输出模板 + 预分配 3 块快照池(常态循环复用,不每帧分配)
+    out_meta_.clear();
+    out_nbytes_.clear();
     for (size_t i = 0; i < det->outs.size(); ++i) {
       size_t n = det->outs[i].nbytes;
       if (!n) n = (size_t)det->outs[i].c * det->outs[i].h * det->outs[i].w *
                   (det->outs[i].dtype == DType::I8 ? 1 : det->outs[i].dtype == DType::F16 ? 2 : 4);
-      snap_[i].assign(n, 0);
+      QTensor meta = det->outs[i];
+      meta.data = nullptr;
+      out_meta_.push_back(meta);
+      out_nbytes_.push_back(n);
+    }
+    snap_free_.clear();
+    for (int k = 0; k < 3; ++k) {
+      auto b = make_buf();
+      snap_free_.push_back(std::move(b));
     }
     ready = true;
     return true;
   }
 
-  // 串行化 rknn_run,并在锁内把输出拷到 snap_(NPU 输出会被下一帧覆盖)
-  bool run_and_snapshot() {
-    std::lock_guard<std::mutex> lk(run_mu);
-    if (!det->run()) return false;
-    snapshot_locked();
-    return true;
+  std::shared_ptr<SnapBuf> acquire_snap() {
+    std::lock_guard<std::mutex> lk(snap_mu_);
+    if (!snap_free_.empty()) {
+      auto p = std::move(snap_free_.back());
+      snap_free_.pop_back();
+      return p;
+    }
+    return make_buf();
+  }
+  void release_snap(std::shared_ptr<SnapBuf> p) {
+    if (!p) return;
+    std::lock_guard<std::mutex> lk(snap_mu_);
+    snap_free_.push_back(std::move(p));
   }
 
-  // 用 worker 自己 dup 出来的 ctx 跑;输出仍快照到本 session
-  bool run_with_ctx(rknn_context ctx) {
-    std::lock_guard<std::mutex> lk(run_mu);
-    if (!det->run_ctx(ctx)) return false;
-    snapshot_locked();
+  // 单模型单 NPU worker 调用;输出拷到传入任务自己的快照
+  bool run_and_snapshot(SnapBuf* out) {
+    if (!out || !det->run()) return false;
+    for (size_t i = 0; i < det->outs.size() && i < out->bufs.size(); ++i) {
+      const QTensor& q = det->outs[i];
+      auto& buf = out->bufs[i];
+      size_t n = q.nbytes ? (size_t)q.nbytes : buf.size();
+      if (n > buf.size()) n = buf.size();
+      if (!q.data || !n) continue;
+      memcpy(buf.data(), q.data, n);
+      out->qs[i] = q;
+      out->qs[i].data = (const int8_t*)buf.data();
+    }
     return true;
   }
-  const std::vector<QTensor>& snap() const { return snap_q_; }
 
   rknn_context& ctx() { return det->ctx(); }
 
  private:
-  void snapshot_locked() {
-    for (size_t i = 0; i < det->outs.size(); ++i) {
-      const QTensor& q = det->outs[i];
-      size_t n = q.nbytes ? (size_t)q.nbytes : snap_[i].size();
-      if (n > snap_[i].size()) n = snap_[i].size();
-      if (!q.data || !n) continue;
-      memcpy(snap_[i].data(), q.data, n);
-      snap_q_[i] = q;
-      snap_q_[i].data = (const int8_t*)snap_[i].data();
-    }
+  std::shared_ptr<SnapBuf> make_buf() {
+    auto b = std::make_shared<SnapBuf>();
+    b->bufs.resize(out_nbytes_.size());
+    b->qs = out_meta_;
+    for (size_t i = 0; i < out_nbytes_.size(); ++i) b->bufs[i].assign(out_nbytes_[i], 0);
+    return b;
   }
-  std::vector<std::vector<uint8_t>> snap_;
-  std::vector<QTensor> snap_q_;
+  std::vector<QTensor> out_meta_;
+  std::vector<size_t> out_nbytes_;
+  std::mutex snap_mu_;
+  std::vector<std::shared_ptr<SnapBuf>> snap_free_;
 };

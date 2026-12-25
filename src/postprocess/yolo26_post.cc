@@ -61,7 +61,7 @@ bool Yolo26Post::setup(const std::vector<TensorMeta>& metas, int in_w, int in_h,
                        const PostConfig& cfg, std::string* err) {
   if (!setup_layout(metas, in_w, in_h, cfg, err)) return false;
   const bool pose = layout_ == Layout::POSE3;
-  if (cfg_.nms < 0) cfg_.nms = pose ? 1 : 0;
+  if (cfg_.nms < 0) cfg_.nms = 1;  // 检测/pose 默认开启类别内 NMS(去重复框)
   if (cfg_.nms_iou < 0.f) cfg_.nms_iou = pose ? 0.7f : 0.45f;
   if (cfg_.topk < 0) cfg_.topk = pose ? 300 : 100;
   return true;

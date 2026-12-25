@@ -40,11 +40,12 @@ struct PostJob {
   TraceRecord trace;
   void* session = nullptr;
   bool infer_ok = false;
+  std::shared_ptr<ModelSession::SnapBuf> snap;  // 本任务独占输出快照所有权
 };
 
 class RgaExecutor {
  public:
-  RgaExecutor(Monitor& mon, TraceRing* ring) : mon_(mon), ring_(ring) {}
+  explicit RgaExecutor(Monitor& mon) : mon_(mon) {}
 
   // 每个 subscriber 一个 in-queue;out_qs 是 模型 id -> NPU 队列(由 NpuExecutor 提供)
   bool start(std::vector<Subscriber*> subs,
@@ -59,9 +60,10 @@ class RgaExecutor {
     for (auto* sub : subs) {
       // RGA 提交/等 fence 线程放 A55 空闲核(cpu_a55[2]/[3]),不抢 A76 的 sink/post/NPU 线程
       const int cpu = cpu_ids ? cpu_ids[2 + (i++ % 2)] : -1;
-      workers_.emplace_back([this, sub, cpu] {
+      TraceRing* ring = mon_.make_ring(2048);  // 每 worker 独立 ring(真 SPSC)
+      workers_.emplace_back([this, sub, cpu, ring] {
         ThreadPool::pin_cpu(cpu);
-        loop(*sub);
+        loop(*sub, ring);
       });
     }
     return true;
@@ -75,7 +77,7 @@ class RgaExecutor {
   }
 
  private:
-  void loop(Subscriber& sub) {
+  void loop(Subscriber& sub, TraceRing* ring) {
     ModelSession* sess = by_id_[sub.model_id];
     TraceRecord r0;
     r0.model_id = sub.model_id;
@@ -89,7 +91,7 @@ class RgaExecutor {
       r.t_dispatch = now_ns();
       if (!sess->rga_ready && !init_rga(*sess, f)) {
         r.drop_reason = 4;
-        ring_->push(r);
+        ring->push(r);
         f.release();
         continue;
       }
@@ -98,7 +100,7 @@ class RgaExecutor {
       r.t_pre_end = now_ns();
       if (!ok) {
         r.drop_reason = 4;
-        ring_->push(r);
+        ring->push(r);
         f.release();
         continue;
       }
@@ -112,7 +114,7 @@ class RgaExecutor {
       auto it = out_qs_.find(sub.model_id);
       if (it == out_qs_.end() || !it->second || !it->second->push(std::move(j))) {
         r.drop_reason = 1;
-        ring_->push(r);
+        ring->push(r);
         f.release();
         continue;
       }
@@ -134,7 +136,6 @@ class RgaExecutor {
  public:
   std::atomic<bool> running_{true};
   Monitor& mon_;
-  TraceRing* ring_;
   ThreadPool pool_;
   std::vector<std::thread> workers_;
   std::map<uint32_t, ModelSession*> by_id_;

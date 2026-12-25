@@ -102,7 +102,7 @@ inline void seg_hist_neon(const uint8_t* p, size_t n, int nbins, uint64_t* hist)
 
 class PostExecutor {
  public:
-  PostExecutor(Monitor& mon, TraceRing* ring) : mon_(mon), ring_(ring) {}
+  explicit PostExecutor(Monitor& mon) : mon_(mon) {}
 
   bool start(const std::vector<std::shared_ptr<ModelSession>>& sessions,
              BoundedQueue<PostJob>& in,
@@ -119,7 +119,9 @@ class PostExecutor {
     // 这里按「每模型一个 worker」更直接,线程数 = 模型数,cap 到 nthreads。
     // 简化:单输入队列 + n 线程,靠 NPU 出队顺序自然轮询。
     for (int i = 0; i < nthreads; ++i) {
-      workers_.emplace_back([this, cpu = cpu_ids ? cpu_ids[i] : -1] { worker(cpu); });
+      const int cpu = cpu_ids ? cpu_ids[i] : -1;
+      TraceRing* ring = mon_.make_ring(2048);  // 每 worker 独立 ring(真 SPSC)
+      workers_.emplace_back([this, cpu, ring] { worker(cpu, ring); });
     }
     return true;
   }
@@ -132,13 +134,16 @@ class PostExecutor {
   }
 
  private:
-    void worker(int cpu_id) {
+    void worker(int cpu_id, TraceRing* ring) {
     if (cpu_id >= 0) ThreadPool::pin_cpu(cpu_id);
     while (running_.load()) {
       PostJob j;
       if (!in_->pop(j)) break;
       ModelSession* s = (ModelSession*)j.session;
-      if (!s || !j.infer_ok) continue;
+      if (!s || !j.infer_ok || !j.snap) {
+        if (s) s->release_snap(std::move(j.snap));
+        continue;
+      }
       TraceRecord r = j.trace;
       r.t_post_start = now_ns();
       Result res;
@@ -147,11 +152,12 @@ class PostExecutor {
       res.frame_seq = j.frame_seq;
       res.t_capture_ns = j.t_capture;
       res.data.classes = &s->cfg.classes;  // 模型类别名表(渲染层用,空=内置兼容表)
-      res.ok = run_post(*s, res.data);
+      res.ok = run_post(*s, *j.snap, res.data);
+      s->release_snap(std::move(j.snap));
       r.t_post_end = now_ns();
       r.t_result = now_ns();
       r.drop_reason = res.ok ? 0 : 4;  // 失败也推记录,让 monitor 统一计 err
-      ring_->push(r);
+      ring->push(r);
       if (!res.ok) continue;
       // track stage 开启时投递到 track 队列(单写者 tracker 线程),否则直达聚合器
       if (track_q_) {
@@ -165,8 +171,8 @@ class PostExecutor {
     }
   }
 
-  bool run_post(ModelSession& s, DetResult& out) {
-    const auto& outs = s.snap();  // 锁内快照,不被下一帧覆盖
+  bool run_post(ModelSession& s, const ModelSession::SnapBuf& snap, DetResult& out) {
+    const auto& outs = snap.qs;  // 本 job 独占快照
     if (s.is_depth) {
       // FP16 浮点深度(米) -> uint16 厘米(0 无效),按行跨度读取;
       // letterbox 一并带上,聚合阶段把原图框映射进深度图
@@ -198,10 +204,17 @@ class PostExecutor {
     }
     if (s.is_seg) {
       out.mask.resize((size_t)s.segp.width() * s.segp.height());  // argmax 会写满,不必先清零
-      s.segp.run(outs[0], out.mask.data(), SegImpl::AUTO);
+      const int st = SegPost::kMarginStride;
+      const int gw = SegPost::margin_grid_dim(s.segp.width(), st);
+      const int gh = SegPost::margin_grid_dim(s.segp.height(), st);
+      out.seg_margin.resize((size_t)gw * gh);
+      s.segp.run_with_margin(outs[0], out.mask.data(), out.seg_margin.data(), st, SegImpl::AUTO);
       out.mask_w = s.segp.width();
       out.mask_h = s.segp.height();
       out.num_classes = s.segp.num_classes();
+      out.seg_margin_w = gw;
+      out.seg_margin_h = gh;
+      out.seg_margin_stride = st;
       // 类别直方图(前 16 类)
       uint64_t hist[16] = {};
 #ifdef POST_HAVE_NEON
@@ -223,7 +236,6 @@ class PostExecutor {
  public:
   std::atomic<bool> running_{false};
   Monitor& mon_;
-  TraceRing* ring_;
   BoundedQueue<PostJob>* in_ = nullptr;
   Aggregator* agg_ = nullptr;
   BoundedQueue<Result>* track_q_ = nullptr;

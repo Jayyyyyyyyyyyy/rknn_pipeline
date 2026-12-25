@@ -121,6 +121,7 @@ class Monitor {
   ~Monitor() { stop(); }
 
   TraceRing* make_ring(size_t cap = 4096) {
+    std::lock_guard<std::mutex> lk(mu_);
     auto* r = new TraceRing(cap);
     rings_.emplace_back(r);
     return r;

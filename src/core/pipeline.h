@@ -112,6 +112,7 @@ class Pipeline {
     std::shared_ptr<const JoinedFrame> j;  // 渲染快照(不含 depth:不渲染,省拷贝)
     bool redraw = true;
     bool seg_new = true;
+    bool seg_hide = false;  // nav 确认 CorridorLost 时隐藏分割叠色,避免残留假绿色
     std::string nav_text;
     std::string nav_info;  // 左上角信息条(触发条件+数值+帧号)
     NavIndicator ind;
@@ -130,9 +131,9 @@ class Pipeline {
   BoundedQueue<sched::PostJob> q_post_{16, BoundedQueue<sched::PostJob>::DROP_OLDEST};
   BoundedQueue<Result> q_track_{32, BoundedQueue<Result>::DROP_OLDEST};
   BoundedQueue<SinkJob> q_sink_{4, BoundedQueue<SinkJob>::DROP_NEW};  // 满则等,不丢帧
-  sched::RgaExecutor rga_{mon_, nullptr};
-  sched::NpuExecutor npu_{mon_, nullptr};
-  sched::PostExecutor post_{mon_, nullptr};
+  sched::RgaExecutor rga_{mon_};
+  sched::NpuExecutor npu_{mon_};
+  sched::PostExecutor post_{mon_};
   std::unique_ptr<FrameSource> src_;
   RgaSink rga_sink_;
   AlertPlayer alert_;
@@ -147,7 +148,4 @@ class Pipeline {
   std::thread track_th_;
   std::thread sink_th_;
   std::atomic<bool> running_{false};
-  TraceRing* ring_rga_ = nullptr;
-  TraceRing* ring_npu_ = nullptr;
-  TraceRing* ring_post_ = nullptr;
 };

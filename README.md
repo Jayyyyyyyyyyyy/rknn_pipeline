@@ -5,6 +5,60 @@ MP4 或 UVC 摄像头 → MPP 硬解(NV12 dma-buf)→ FrameDispatcher → RGA le
 
 ## 版本
 
+- **v2.10.0** — 统一时间尺度/鲁棒感知(Trust-Budget / Evidence,取代分散 ms 滞回):
+  ① **观测一致性门控** — NavStage 对每个新 seg 观测(同采集帧 det 配对)做 2-of-3 中位数离群门控
+  (目标横向跳变 `jump_max=0.08`、面积/宽度单帧骤降 `drop_ratio=0.5`、margin 相对中位数骤降);
+  单帧离群/空白/低 margin 不再直接报警,而是进入**信任预算** `trust_hold_ms=200`(coasting),
+  沿用上次接受态与目标 EMA,overlay 冻结上次接受的 seg 小画布;
+  ② **连续证据确认故障/恢复** — 缺测/离群持续超过信任预算才确认故障
+  (区域/几何 `CorridorLost`;低置信/离群/过期 `SensorWarn`,原因与 margin/cells/age 保留到
+  info 条);故障后连续 `evidence_obs=2` 个好观测立即恢复,不再有 300ms 恢复惩罚;
+  ③ **Decision 证据化** — 删除 `lost_enter/exit`、`invalid_warn_ms`、`recovery_exit_ms`、
+  `veer_prompt_*_ms` 等状态计时;强制偏移按新观测序号计数(Blocked 2 观测 ≈132ms,
+  Angle/Trunc/Shallow 3 观测 ≈200ms);障碍 STOP 保留独立危险旁路 `stop_enter/exit/hold_ms`,
+  不被信任预算平滑;`quality_fail_confirm_ms` 等旧配置键删除,统一为 `nav.temporal` 配置块;
+  ④ **近场浅区自适应** — `min_reach_y` 0.10→0.05(`far_y=0.944` 只有 5.6% 前视也能给近场目标),
+  消除 546 小区域 Shallow Stop;真正无锚点区域/质量失败仍 fail-closed;
+  ⑤ **显示同步** — 信息条显示真实故障原因与 `[容错:reason]` 标识;`CorridorLost` 隐藏分割叠色
+  避免残留假绿色;`f=488`/`f=548`/`f=546~562` 单帧抖动/恢复滞后问题统一解决。
+  新增 `test_trust` 单测与 `nav_event_stats.py` 短停留(<300ms)/ABA(<500ms)闪变统计。
+
+- **v2.9.2** — 感知抖动容错与安全状态退出滞回(解决单帧模型不稳导致横幅闪变):
+  ① **统一无效确认窗** — `quality_fail_confirm_ms: 150` 覆盖几何质量、margin 低置信、
+  seg/det 新鲜度失败:失败期间沿用上次有效感知(不清空 `perc_`,不重置 EMA、不切横幅),
+  持续失败才进 `CorridorLost`/`SensorWarn`;修复此前 hold 分支提前清 `perc_` 导致
+  `f=818` 单帧闪“感知异常”的缺陷;
+  ② **seg/det 同帧配对** — seg 新帧按 `t_capture_ns` 等同一采集帧 det(最多
+  `det_pair_wait_ms: 80`,超时才退化用最近 det),擦框/障碍融合只取同帧 det,
+  消除 det/seg 到达顺序造成的质量门翻面;
+  ③ **安全状态退出确认** — 新增 `hysteresis.recovery_exit_ms: 300`:`SensorWarn`
+  与浅区/截断方向不明触发的 `Stop` 回直行前要求连续正常感知 300ms,防止
+  Stop→Straight 单帧闪回;真实障碍 STOP 仍走原 `stop_exit_ms` 滞回;
+  ④ **提示原因细化** — `SensorWarn` 信息条区分 `seg过期 age` / `det结果过期` /
+  `低置信 margin/cells`,不再统一误写 `seg>1000ms`。
+
+- **v2.9.1** — 修复 cut3502 回放中 `无盲道，请停止` 高频误触发 + 左偏阈值:
+  ① **几何只随新 seg 帧重算**——此前 det 结果(比 seg 早到)和 seg 结果各触发一次重算,
+  同一 seg 帧可能先配旧/新 det 算一次、再算一次,质量门在两帧错配组合间来回翻导致
+  `CorridorLost` 高频。现 `NavStage` 用 seg `frame_seq` 判重,同一 seg 帧的 det/depth 更新
+  不再重算几何;
+  ② **质量门阈值按 3502 帧回放重校准**——`min_anchor_width` 0.06→0.02(原阈值拒绝
+  0.05~0.07 的正常窄人行道),`min_region_frac` 0.002→0.0005,`seg_min_margin` 150→120
+  (窄区域采样少时正常 margin 可到 123~170);新增 `quality_fail_confirm_ms: 150`:
+  质量门短暂失败先沿用上次有效几何、不重置 EMA,持续超时才 `CorridorLost`;
+  ③ **STOP 进入必须当前帧仍有阻挡**——`stop_hold` 只用于已处于 STOP 的退出宽限,
+  单帧未知距离/消失障碍不再被 hold 拖成新 STOP,消除大量「停止(深度宽限窗内)」;
+  info 条/日志区分区域过浅/截断/深度宽限;
+  ④ **左偏专用阈值**——新增 `offset.left_deadband: 0.08`(右偏仍 0.062),角度强制路径
+  横向下限取 `max(angle_min_offset, deadband_for(off))`,左偏告警减少。
+
+- **v2.9.0** — 沿可行道路安全行走加固(V1~V4;范围仅直行安全,不含过马路/拐弯/地图):
+  ① **决策/几何 fail-closed**——感知无效/几何质量失败不沿用旧目标(EMA 重置),截断/过浅等方向不可靠时绝不退回直行,几何质量失败绕过 `lost_enter` 直接 `CorridorLost`,安全态绕过节流必播事件,低置信感知按 `invalid_warn_ms` 报 `SensorWarn` 并重置强制偏移计时;
+  ② **分割质量门**——SegPost 在 argmax 同趟采样 top1−top2 margin(8px 步长 80×80 网格,通道主序+NEON 查表,post_p95 基本不变);NavStage 只统计锁定区域内采样点 margin 均值,低于 `seg_min_margin`(150,正常回放 p01≈185)判感知无效;另检查锚点宽度/交叠/区域面积质量门;
+  ③ **障碍/测距可靠性**——det 类别内 NMS 默认开启(YAML `nms/iou/topk` 可配);depth−det 按采集时间戳双向配对,窗口 `depth_sync_max_ms`(700ms,覆盖 depth p95≈508ms),过期或错配即清空旧距离标未知(每帧检查,不残留);未知距离仅当占道比 ≥ `stop_block` 时 fail-closed 停止,正前方未知距离仍由廊道截断强制偏移兜底;障碍融合槽位按危险度优先保留;
+  ④ **并发/收尾**——每 worker 独立 SPSC TraceRing 修复多生产者竞争;NPU 输出改任务独占快照池(`shared_ptr` 移交 Post)消除共享缓冲覆盖;det 新鲜度门 `det_max_age_ms`(500ms,过期判感知无效);`stop()`/SIGTERM 先唤醒队列再 join,SIGTERM 收尾能正常封装 mp4;ffmpeg 封装改 `fork/execvp`(无 shell)+ `mkstemp` 临时裸流 + 临时 mp4 原子 rename,输出帧计数原子化。
+  新增固定基准 `tools/bench_nav.cc`(NavStage CPU 微基准)与 `tools/bench_replay.sh`(固定视频回放耗时/事件统计);V0→V4 回放输出 450 帧、drop_q=0、timeout=0,det/seg/depth e2e_p95 保持 ~32/64/508ms 无回归。
+
 - **v2.8.1** — off 分布标定:安装偏置扣除 + 数据推导阈值。正常行走 found 帧 off
   实测(cut3502 两次回放合并 n=4016):中位数 **+0.091**(两次极差 0.0001,右镜腿
   安装/佩戴的系统性偏置),σ_robust(MAD)=0.0277,**非正态**(skew −2.6 / kurt +12.5,
@@ -248,9 +302,11 @@ track:
 `kind: depth` 的模型只走前处理 + RKNN,不做后处理:输出 (1,1,H,W) FP16 深度(米),
 Post 阶段转成 uint16 厘米图(0 = 无效)并带上该模型的 letterbox。每帧聚合后,
 用**深度模型自己的 letterbox** 把检测框映射进深度图,框内采样(≤2048 点),
-按 min~max 分 64 桶取众数桶均值(框内占主导的深度面,比均值抗背景/遮挡),
-得到 `Det::dist`(米)。深度结果按采集时间戳判过期(>2s 不参与标注),
-框标签显示为 `car 92% 3.2m`。
+按 25cm 固定分桶(0.3m~20m 共 79 桶,主桶需 ≥8 点且占比 ≥8%)取主桶均值
+(框内占主导的深度面,比均值抗背景/遮挡),得到 `Det::dist`(米)。
+深度与检测按**采集时间戳双向配对**:两者差与深度年龄均 ≤ `nav.depth_sync_max_ms`
+(默认 700ms,覆盖 depth p95≈508ms),每帧检查,过期/错配即清空旧距离标未知,
+不残留旧读数;框标签显示为 `car 92% 3.2m`。
 
 ```yaml
   - name: depth
@@ -264,29 +320,39 @@ Post 阶段转成 uint16 厘米图(0 = 无效)并带上该模型的 letterbox。
 
 ## 盲道导航(M1/M2/M3)
 
-`nav.enable: true` 时,decode_loop 在有结果更新的帧上内联跑决策层(纯 CPU,<0.2ms)。
+`nav.enable: true` 时,decode_loop 每帧内联跑决策层(纯 CPU;离线微基准
+A55≈0.64ms/帧、A76≈0.20ms/帧,无新模型结果帧走缓存路径 <1µs)。
 核心是**固定锚点 + 区域锁定**:取 seg 模型类别图(只扫 letterbox 内容区,排除 padding),
 锚点是画面底部中心一个**固定小半圆**(圆心 `anchor_cx`、半径 `anchor_radius` 都是常量,
 逐帧不动),与它有交集的可行走连通域(4 邻域,`path_class`)即"当前可行区域";
 交集最大的那块被锁定(其余连通域一律不用)。锁定区域内按 `rows` 采 10 行取各行区间中点
 (逐行吸附,优先重叠段,缝隙 ≤ 8% 内容宽;最近 `corridor_check.rows` 行至少 `min` 行命中
 才算区域存在),目标点 T = **锁定区域最深采样行的中线点**(随分割逐帧变化,永远落在可行区内,
-不外推、不依赖固定目标行)。廊道校验:锚点→T 的**连线中心**逐行落在锁定区域内(半圆内的行
-不要求;失败行占比 ≤ `fail_tol`(默认 15%)当掩码边缘噪声忽略、不算截断,超过才算)且不与
+不外推、不依赖固定目标行)。**质量门**:锚点走廊宽度 ≥ `min_anchor_width`(0.02)、半圆交叠 ≥ `min_overlap_frac`(0.04)、
+锁定区域面积 ≥ `min_region_frac`(0.0005),且锁定区域内分割采样 top1−top2 margin 均值
+≥ `seg_min_margin`(默认 120;0=关闭)。**统一信任预算**:每个新 seg 观测做 2-of-3 中位数离群门控,
+单帧空白/低 margin/目标跳变不更新接受态、不报警,200ms 信任预算内沿用上次接受态(coasting);
+持续失败才确认 `CorridorLost`/`SensorWarn`,故障后连续 2 个好观测立即恢复;同一 seg 帧的
+det/depth 后到不重算几何(避免跨帧组合翻转),同采集帧 det 配对等待 `det_pair_wait_ms=80`。廊道校验:锚点→T 的**连线中心**逐行落在锁定区域内(半圆内的行
+不要求;失败行占比 ≤ `fail_tol`(默认 5%)且连续失败采样行 ≤ `max_fail_run`(默认 1,
+只容忍孤立单点噪声)才当掩码边缘噪声忽略、不算截断,超过才算)且不与
 任何 det 框相交(校验用擦除 det 框后的类别图——seg 会把车辆大侧面误判为可行类);窄行
 放不下带宽不算截断,band_half 只用于目标行处画带。廊道在域内且 |EMA 方向角| ≤ `max_angle_deg` →
 **保持执行**(按偏移双阈值正常判直行/偏移);角度超限(还须 |offset| ≥
 `angle_min_offset` 横向下限——16:9 下最浅前视时 45° 仅需 5.6% 幅宽,低于死区的
 "角度证据"是头动误报主源)或廊道被截断 → **提示偏移**
-(决策层绕过死区强制播报偏移,方向取目标所在侧;Blocked 撞障碍走快档
-`veer_prompt_blocked_ms`,角度/截断/过浅走慢档 `veer_prompt_angle_ms`,退出即时)。
+(决策层绕过死区强制播报偏移,方向取目标所在侧;Blocked 撞障碍需连续 2 个新观测
+`prompt_blocked_obs=2`,角度/截断/过浅需 3 个 `prompt_slow_obs=3`,退出即时;
+截断/过浅等方向不可判定时 fail-closed 进 STOP,不退回 Straight);`min_reach_y=0.05`
+允许近场目标,小区域不再直接 Shallow Stop。
 目标固定为区域最深点、不做可达退化:
 截断的廊道照实画出来,**提示判定的廊道和画面画的是同一条**。目标点过
-`ema_alpha` EMA(**全链路唯一平滑源**:角度/偏移/提示/显示都由它派生,丢失期保持
-不重置),画面上半透明灰线标出 A→T 连线 + ±band_half 廊道边线,底部中心画出
+`ema_alpha` EMA(**全链路唯一平滑源**:角度/偏移/提示/显示都由它派生;有效帧更新,
+几何质量失败/无有效目标时重置,禁止旧目标跨失效区间带回),画面上半透明灰线标出 A→T 连线 + ±band_half 廊道边线,底部中心画出
 锚点半圆。偏移量(帧宽归一化)= EMA 目标 x − 锚点 x,直接双阈值判直行/偏移
-(决策无二次 EMA);走廊丢失、近距阻挡、感知无效
-都走时间基滞回(进入快/退出慢,与帧率无关)。事件(中文)打到 stdout:正常时按
+(决策无二次 EMA);走廊丢失/感知无效由 NavStage 连续证据确认后直接进入
+`CorridorLost`/`SensorWarn`,连续 2 个好观测立即恢复;近距障碍 STOP 保留独立危险旁路
+`stop_enter/stop_exit/stop_hold_ms`;安全态(CorridorLost/SensorWarn)绕过播报节流。事件(中文)打到 stdout:正常时按
 `straight_repeat_ms` 周期播报
 "保持直行"(首个有效直行帧立即播),道路不居中播"向左前方偏移"/"向右前方偏移"。
 overlay 顶部居中显示状态横幅(36px):字库含 CJK(默认 wqy-zenhei / Noto Sans CJK)时
@@ -299,10 +365,13 @@ M2 障碍融合(`obstacle.h`,用未擦除的原始类别图——障碍占住的
 (连通段规则同上,种子=锚点行中心;被障碍自身像素遮挡时向上探 8 行),算侧向
 (bbox 中心相对走廊中心,±`obstacle_side_thresh` 帧宽内算正前方)与占道比
 (`block_ratio` = bbox 与走廊交叠宽 / 走廊宽)。距离取 depth 模型的 `Det::dist`(米),
-按近→远保留最多 4 个。`dist ≤ stop_dist_m` 且(正前方 **或** 占道比 ≥ `stop_block`)
-→ STOP——窄人行道上偏向一侧的车辆/行人实占走廊大半,只按中心线判会漏 STOP;
-其余侧向障碍只走偏移播报(绕行),不停止。深度模型 ~4fps,`stop_hold_ms` 宽限窗内
-短暂的远读不清零 STOP 进入计时、不启动退出计时,避免 3m 级障碍因读数抖动漏报。
+按危险度优先(挡路 > 未知距离 > 距离近)保留最多 4 个。`dist ≤ stop_dist_m` 且
+(正前方 **或** 占道比 ≥ `stop_block`)→ STOP——窄人行道上偏向一侧的车辆/行人实占
+走廊大半,只按中心线判会漏 STOP;距离未知时仅当占道比 ≥ `stop_block` 才 fail-closed
+判挡路(中心线未知障碍交廊道截断/强制偏移兜底);其余侧向障碍只走偏移播报(绕行),
+不停止。深度模型 ~3Hz,`stop_hold_ms` 宽限窗内短暂的远读不清零 STOP 进入计时、
+不启动退出计时,避免 3m 级障碍因读数抖动漏报;`depth_sync_max_ms` 超窗则清空距离
+标未知。检测类别内 NMS 默认开启(YAML `nms: 1`,`iou: 0.45`,`topk` 可配)。
 
 光流诊断(`flow_lk.h`,v2.8.0 起不参与决策):flow 线程每帧对源帧 Y 平面
 (1/4 下采样)→ 3 层金字塔 → 网格角点 LK,取全局位移中值 + 内点率
@@ -327,29 +396,44 @@ nav:
   corridor_check: {rows: 3, min: 2}   # k-of-n 走廊存在判定
   line:                   # 固定锚点+区域锁定:锚点=底部中心固定小半圆,锁定与它相交的可行连通域
     anchor_cx: 0.591      # 锚点半圆圆心 x(右移 0.091 = 安装偏置标定;0.5=不标定)
-    anchor_radius: 0.05   # 锚点半圆半径(帧宽归一化,固定不动)
+    anchor_radius: 0.025  # 锚点半圆半径(帧宽归一化,固定不动)
     max_angle_deg: 45     # EMA 目标方向角上限,超过提示偏移
-    band_half: 0.03       # 带状单侧半宽(帧宽归一化;窄行收敛为段宽 30%)
+    band_half: 0.015      # 带状单侧半宽(帧宽归一化;窄行收敛为段宽 30%)
     stride_rows: 2        # 连线校验的 mask 行采样步长
-    min_reach_y: 0.10     # 目标点最小前视深度(锚点 y 差,原图归一化;更近不选)
-    ema_alpha: 0.5        # 目标点 EMA = 全链路唯一平滑源(角度/偏移/提示都由它派生)
-    fail_tol: 0.15        # 连通失败行占比容忍(<= 此值当掩码噪声忽略,0=每行必检)
-    angle_min_offset: 0.10 # 角度路径横向下限:低于死区的"角度证据"是头动误报主源,不信任
-  offset: {deadband: 0.03, strong: 0.05, exit_ratio: 0.5}  # 直行死区/强偏(帧宽归一化,
+    min_reach_y: 0.05     # 近场自适应:允许仅底部 ~5% 前视的近场目标
+    ema_alpha: 0.25       # 目标点 EMA = 全链路唯一平滑源(角度/偏移/提示都由它派生)
+    fail_tol: 0.05        # 连通失败行占比容忍(<= 此值且连续失败<=max_fail_run 忽略)
+    max_fail_run: 1       # 连续失败采样行上限(1=只容忍孤立单点,连续2点即截断)
+    min_anchor_width: 0.02 # 锚点走廊最小宽度(帧宽归一化;仅挡极小碎片)
+    min_overlap_frac: 0.04 # 锚点半圆最小交叠比例
+    min_region_frac: 0.0005 # 锁定连通域最小面积占 mask 比例(约 205px@640)
+    angle_min_offset: 0.062 # 角度路径横向下限(低于死区的"角度证据"不信任)
+  offset: {deadband: 0.062, left_deadband: 0.08, strong: 0.124, exit_ratio: 0.5}  # 直行死区/强偏(帧宽归一化,
                      # 决策无二次 EMA);退出阈值=exit_ratio×deadband(施密特防边界摆动)
-  hysteresis: {lost_enter_ms: 500, lost_exit_ms: 300, stop_enter_ms: 200, stop_exit_ms: 600,
-               stop_hold_ms: 400,   # stop_hold_ms:深度抖动宽限窗
-               veer_prompt_blocked_ms: 300, veer_prompt_angle_ms: 600}  # 强制偏移双档计时
-  announce: {min_interval_ms: 1800, stop_repeat_ms: 3000, straight_repeat_ms: 4000, invalid_warn_ms: 2000}
+  temporal:            # 统一时间尺度:观测一致性 + 信任预算 + 连续证据
+    evidence_obs: 2    # 连续坏观测确认故障 / 连续好观测确认恢复
+    median_window: 3   # 2-of-3 中位数离群门控
+    trust_hold_ms: 200 # 单帧缺测/离群时沿用上次接受态的最长时间(coasting)
+    jump_max: 0.08     # 目标点单帧跳变离群门限(归一化)
+    drop_ratio: 0.5    # 面积/宽度单帧骤降比例门限(相对中位数)
+    prompt_blocked_obs: 2  # Blocked 强制偏移连续新观测数
+    prompt_slow_obs: 3     # Angle/Trunc/Shallow 强制偏移连续新观测数
+  hysteresis: {stop_enter_ms: 200, stop_exit_ms: 600, stop_hold_ms: 400}
+                     # 仅障碍 STOP 危险旁路保留毫秒滞回
+  announce: {min_interval_ms: 1800, stop_repeat_ms: 3000, straight_repeat_ms: 4000}
   stop_dist_m: 4.0          # 近距障碍(<= 此距离)才参与 STOP 判定
   stop_block: 0.5           # 占道比 >= 此值的宽障碍也算挡路
   obstacle_side_thresh: 0.08  # |障碍中心-走廊中心| <= 帧宽*此值 -> 正前方
   max_result_age_ms: 1000   # seg 结果超过此时长未更新 -> 感知无效
+  depth_sync_max_ms: 700    # depth-det 采集时间戳差/深度年龄上限,超窗清空距离
+  det_max_age_ms: 500       # det 结果最大年龄,过期判感知无效 fail-closed
+  det_pair_wait_ms: 80      # seg 新帧等待同采集帧 det 的最长时间(ms)
+  seg_min_margin: 120       # 锁定区域采样 top1-top2 margin 均值下限(0=关闭)
 ```
 
 绕行路线建议(避开挡路侧的方向指引)在后续里程碑。调试:`RKNN_NAV_DEBUG=1`
-逐帧输出 `[nvd]`(区域/seg 年龄)/`[nvl]`(连线:raw_ang/ema_ang/off/reason/
-prompt_ms)/`[nvo]`(障碍)/`[nvs]`(播报事件+reason);`RKNN_FLOW_DEBUG=1`
+逐帧输出 `[nvd]`(接受观测/区域/年龄)/`[nvh]`(coast/recover/reject 证据状态)/
+`[nvl]`(连线:raw_ang/ema_ang/off/reason/prompt_obs)/`[nvo]`(障碍)/`[nvs]`(播报事件+reason);`RKNN_FLOW_DEBUG=1`
 开启光流诊断线程(逐帧 `[flw]` + 每秒 `[flow]` 耗时统计)。
 
 阈值标定流程(换佩戴方式/安装位后需重标):`RKNN_NAV_DEBUG=1` 回放一段日常行走
@@ -357,10 +441,17 @@ prompt_ms)/`[nvo]`(障碍)/`[nvs]`(播报事件+reason);`RKNN_FLOW_DEBUG=1`
 KS 正态性与建议值(anchor_cx += median;db = 2σ;strong = 4σ;exit_ratio 0.5)→
 回填 yaml。多份日志对比可检查偏置跨场次稳定性。
 
-单测:`test_nav`(走廊扫描中心/letterbox/k-of-n/连通域吸附/中线点列、det 框擦除、锚点区域锁定、
-连线校验与区域最深点引导(角度/截断几何量)、障碍融合侧向+占道比、转向分级、丢失/停止滞回、stop_block 占道比 STOP、
-stop_hold 深度抖动、感知告警、防抖、播报节流、强制偏移双档计时(blocked 快/angle 慢)、
-浅目标角度放大与横向下限、目标点 EMA 尖峰吸收、光流平移恢复/无效判定、指示器绘制与颜色分级)。
+单测:`test_nav`(走廊扫描中心/letterbox/k-of-n/连通域吸附/中线点列、det 框擦除、锚点区域锁定与质量门、
+连线校验与区域最深点引导(角度/截断几何量)、连续失败行截断、分割 margin 质量门、障碍融合侧向+占道比+危险度槽位+未知距离、
+转向分级、fail-closed 方向不可判 STOP、几何失败直进 CorridorLost、丢失/停止滞回、stop_block 占道比 STOP、
+stop_hold 深度抖动、感知告警、防抖/节流、强制偏移双档计时(blocked 快/angle 慢)、
+浅目标角度放大与横向下限、目标点 EMA 尖峰吸收、光流平移恢复/无效判定、指示器绘制与颜色分级);
+`test_seg` 含 margin 采样与 mask 不变断言;`test_post` 含 NMS 默认开/显式关;`test_depth` 含深度配对新鲜度;`test_trust` 覆盖单帧坏帧/低 margin coasting、信任预算耗尽故障、连续 2 观测恢复。
+
+固定基准:`tools/bench_nav.cc`(NavStage/Decision CPU 微基准,可 `taskset` 绑核)与
+`tools/bench_replay.sh <label> [max_frames]`(固定视频回放输出墙钟/帧数/模型耗时 p95/丢帧/
+nav 事件计数)。`tools/nav_event_stats.py log...` 进一步按状态统计事件频率、「保持直行」间隔
+与序列,并对比多个版本日志的事件数差。
 
 ### 提示音(耳机口)
 

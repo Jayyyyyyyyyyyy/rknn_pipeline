@@ -123,6 +123,9 @@ struct DetResult {
   std::vector<uint8_t> mask;        // seg:argmax 类别图 (640*640)
   int mask_w = 0, mask_h = 0;
   int num_classes = 0;
+  // seg 采样质量网格:top1-top2 logit margin(0..255),stride 像素采样
+  std::vector<uint8_t> seg_margin;
+  int seg_margin_w = 0, seg_margin_h = 0, seg_margin_stride = 0;
   // seg 类别像素数(可选,聚合统计用)
   uint64_t hist[16] = {};
   // depth:原始深度图(模型输出空间)。值 = 距离×100(厘米),0 = 无效

@@ -63,7 +63,7 @@ enum class BoxFormat { XYXY, XYWH, LTRB };  // 仅 CONCAT 布局需要指定;SPL
 struct PostConfig {
   int num_classes = 0;        // 0 = 从模型输出自动推断
   float conf = 0.25f;
-  // 以下三项 <0 表示"自动":检测布局 = 无 NMS / Top-K 100 / IoU 0.45;
+  // 以下三项 <0 表示"自动":检测布局 = NMS 开 / Top-K 100 / IoU 0.45;
   //                         POSE3 布局 = 与 ultralytics 一致:NMS 开 / IoU 0.7 / max_det 300
   int topk = -1;              // 最多保留的目标数(max_det)。有 NMS 时是 NMS 之后再截断
   int nms = -1;               // 1=开 0=关

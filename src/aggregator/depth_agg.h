@@ -19,6 +19,17 @@ struct DepthView {
   Letterbox lb{};  // 原图 -> 深度图坐标
 };
 
+// 深度/检测配对时间窗:要求两者采集时间差 <= 窗口,且深度结果相对当前时间未过期。
+inline bool depth_pair_fresh(int64_t det_capture_ns, int64_t dep_capture_ns, int64_t now_ns,
+                             int64_t max_ns) {
+  if (max_ns <= 0 || det_capture_ns <= 0 || dep_capture_ns <= 0) return false;
+  const int64_t skew = det_capture_ns - dep_capture_ns;
+  if (skew > max_ns || skew < -max_ns) return false;
+  if (now_ns > 0 && (now_ns - dep_capture_ns > max_ns || now_ns < dep_capture_ns - max_ns))
+    return false;
+  return true;
+}
+
 // 返回框内深度(米);<0 = 无效(无有效像素 / 样本太少 / 视图为空)
 inline float box_depth_meters(const DepthView& dv, float fx1, float fy1, float fx2, float fy2) {
   if (!dv.data || dv.w <= 0 || dv.h <= 0) return -1.f;

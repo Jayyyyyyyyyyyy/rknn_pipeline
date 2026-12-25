@@ -57,6 +57,29 @@ int main() {
           CHECK(a == ref); CHECK(b == ref); CHECK(c == ref);
           ++cases;
         }
+  // 采样 margin 网格:不改变 mask;margin = clamp((top1-top2)*scale*64, 0, 255)
+  {
+    const int c = 3, h = 5, w = 9, ws = 12;
+    const size_t plane = (size_t)h * ws;
+    std::vector<int8_t> buf(plane * c, 0);
+    auto setv = [&](int ch, int y, int x, int8_t v) { buf[(size_t)ch * plane + (size_t)y * ws + x] = v; };
+    setv(0, 0, 0, 30); setv(1, 0, 0, 10);   // diff=20 * 0.1 = 2.0 -> 128
+    setv(1, 0, 8, 100);                      // diff=100 * 0.1 = 10 -> 饱和 255
+    TensorMeta m; m.c = c; m.h = h; m.w = w;
+    SegPost sp; std::string err;
+    CHECK(sp.setup(m, w, h, &err));
+    QTensor t; t.data = buf.data(); t.dtype = DType::I8; t.c = c; t.h = h; t.w = w;
+    t.w_stride = ws; t.scale = 0.1f;
+    const int st = SegPost::kMarginStride;
+    const int gw = SegPost::margin_grid_dim(w, st), gh = SegPost::margin_grid_dim(h, st);
+    CHECK(gw == 2 && gh == 1);
+    std::vector<uint8_t> mask((size_t)h * w), mask2((size_t)h * w), marg((size_t)gw * gh, 0);
+    sp.run(t, mask.data(), SegImpl::SCALAR);
+    sp.run_with_margin(t, mask2.data(), marg.data(), st, SegImpl::SCALAR);
+    CHECK(mask == mask2);
+    CHECK(marg[0] == 128);
+    CHECK(marg[1] == 255);
+  }
   std::fprintf(stderr, "test_seg: ALL PASSED(%ld 组:3 种数据类型 × 4 种类别数 × 6 种尺寸 × 2 种 stride)\n", cases);
   return 0;
 }

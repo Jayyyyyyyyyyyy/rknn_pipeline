@@ -15,6 +15,12 @@ class SegPost {
   // m:模型唯一输出 (1,C,H,W);要求 H、W 等于模型输入尺寸(全分辨率 logits)
   bool setup(const TensorMeta& m, int in_w, int in_h, std::string* err);
   void run(const QTensor& t, uint8_t* mask, SegImpl impl = SegImpl::AUTO) const;
+  // 同时输出采样网格的 top1-top2 logit margin(0..255,越高越可信):
+  // 不改变 mask 内容;只按 stride 采样读少量位置,避免全图浮点缓冲。
+  void run_with_margin(const QTensor& t, uint8_t* mask, uint8_t* margin, int stride,
+                       SegImpl impl = SegImpl::AUTO) const;
+  static constexpr int kMarginStride = 8;
+  static int margin_grid_dim(int n, int stride) { return (n + stride - 1) / stride; }
   int num_classes() const { return nc_; }
   int height() const { return h_; }
   int width() const { return w_; }

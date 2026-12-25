@@ -18,6 +18,7 @@ struct AnchorSpec {
 struct RegionLock {
   bool found = false;                   // 半圆与某个可行连通域有交集
   int overlap_px = 0;                   // 交集像素数
+  int anchor_px = 0;                    // 半圆覆盖像素数(quality overlap 分母)
   int region_px = 0;                    // 锁定连通域像素数
   float cx_norm = 0.f, cy_norm = 0.f;   // 交集中心(原图归一化,诊断/绘制用)
 };
@@ -81,6 +82,9 @@ inline RegionLock nav_lock_region(const PathMaskView& v, int path_class, const A
     row_lo[i] = lo;
     row_hi[i] = hi;
   }
+  int anchor_px = 0;
+  for (int i = 0; i < ny; ++i)
+    if (row_hi[i] >= row_lo[i]) anchor_px += row_hi[i] - row_lo[i] + 1;
   auto in_semi = [&](int mx, int my) {
     if (my < y0 || my > y1) return false;
     const int r = my - y0;
@@ -176,6 +180,7 @@ inline RegionLock nav_lock_region(const PathMaskView& v, int path_class, const A
   }
   out.found = true;
   out.overlap_px = best_overlap;
+  out.anchor_px = anchor_px;
   out.region_px = best_px;
   out.cx_norm = ((best_sx / best_overlap) - pad_x) / sx / (float)b.src_w;
   out.cy_norm = ((best_sy / best_overlap) - pad_y) / sy / (float)b.src_h;

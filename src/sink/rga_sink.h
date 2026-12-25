@@ -11,6 +11,7 @@
 // 分割 mask 按调色板展开(a≈43%,浅色半透),由 RGA 双线性放大到原分辨率。
 #include <atomic>
 #include <cmath>
+#include <cerrno>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -20,7 +21,9 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <sys/wait.h>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 #include "../utils/logging.h"
@@ -134,10 +137,14 @@ class RgaSink {
   bool open_mp4(const std::string& path, double fps) {
     mp4_path_ = path;
     if (!init_encoder(fps)) return false;
-    // MPP 硬编 → H.264 裸流文件;ffmpeg 在收尾后从文件封装(-c:v copy,零编码开销)
-    raw_path_ = "/tmp/enc_out.h264";
-    rawf_ = fopen(raw_path_.c_str(), "wb");
-    if (!rawf_) return false;
+    // MPP 硬编 → H.264 裸流临时文件(每实例唯一,收尾后由 ffmpeg 封装)
+    char tmpl[128];
+    snprintf(tmpl, sizeof tmpl, "/tmp/rknn_enc_%ld_XXXXXX", (long)getpid());
+    const int fd = mkstemp(tmpl);
+    if (fd < 0) return false;
+    raw_path_ = tmpl;
+    rawf_ = fdopen(fd, "wb");
+    if (!rawf_) { ::close(fd); unlink(raw_path_.c_str()); return false; }
     setvbuf(rawf_, nullptr, _IOFBF, 1 << 20);  // 1MB 缓冲,减少每帧小写入系统调用
     // 流头(SPS/PPS)写在首个 IDR 前,ffprobe 无告警
     const std::vector<uint8_t>& h = enc_.hdr();
@@ -164,7 +171,8 @@ class RgaSink {
   // redraw=false:结果没更新,沿用上一帧 overlay,但仍逐帧编码 ——
   // 输出视频必须与源等长(帧数/时长),不能只在结果更新时出帧。
   // seg_new=false:seg 结果没更新,沿用上一帧调色板(省掉每帧 2MB 的 CPU 写)。
-  void write(const Frame& f, const JoinedFrame& j, bool redraw = true, bool seg_new = true) {
+  void write(const Frame& f, const JoinedFrame& j, bool redraw = true, bool seg_new = true,
+             bool seg_hide = false) {
     if (!rawf_ && rtsp_.url().empty()) return;
     const int64_t t0 = now_ns();
     const DecodedFrame& df = f.raw();
@@ -197,7 +205,7 @@ class RgaSink {
           ++seg_rebuilds_;
         }
       }
-      has_seg_ = seg_res != nullptr;
+      has_seg_ = seg_res != nullptr && !seg_hide;
       // nav 横幅/指示器和 det 框/标签同属 ov_ 层:任一存在就重画(只清上一帧的脏矩形)
       const bool has_nav = !nav_text_.empty() && tc_ != nullptr;
       const bool has_ind = ind_.show;
@@ -325,7 +333,7 @@ class RgaSink {
     // 5) 交给编码线程(MPP 硬编 + 写裸流/推流异步消费,不阻塞 sink 合成下一帧)
     {
       std::lock_guard<std::mutex> lk(enc_mu_);
-      enc_jobs_.push_back({slot, frames_});
+      enc_jobs_.push_back({slot, (int64_t)frames_.load()});
     }
     enc_cv_.notify_all();
     const int64_t t4 = now_ns();
@@ -349,14 +357,36 @@ class RgaSink {
     if (rawf_) {
       fclose(rawf_);
       rawf_ = nullptr;
-      // ffmpeg 从裸流文件封装 mp4;裸流无时间戳,必须指定源帧率,否则时长错
+      // ffmpeg 从裸流文件封装 mp4:裸流无时间戳必须指定帧率;不经 shell(shell 参数
+      // 注入面),先写同目录临时 mp4,成功后原子 rename,失败清理,避免半截输出。
       if (!mp4_path_.empty()) {
-        char cmd[1024];
-        snprintf(cmd, sizeof cmd,
-                 "ffmpeg -y -loglevel warning -framerate %.3f -f h264 -i %s -c:v copy '%s'",
-                 fps_, raw_path_.c_str(), mp4_path_.c_str());
-        int rc = system(cmd);
-        LOGI("[rga_sink] ffmpeg 封装 rc=%d\n", rc);
+        char fpsbuf[32];
+        snprintf(fpsbuf, sizeof fpsbuf, "%.3f", fps_);
+        const std::string tmp_mp4 = mp4_path_ + ".tmp." + std::to_string((long)getpid()) + ".mp4";
+        unlink(tmp_mp4.c_str());
+        char* argv[] = {const_cast<char*>("ffmpeg"), const_cast<char*>("-y"),
+                        const_cast<char*>("-loglevel"), const_cast<char*>("warning"),
+                        const_cast<char*>("-framerate"), fpsbuf, const_cast<char*>("-f"),
+                        const_cast<char*>("h264"), const_cast<char*>("-i"),
+                        const_cast<char*>(raw_path_.c_str()), const_cast<char*>("-c:v"),
+                        const_cast<char*>("copy"), const_cast<char*>(tmp_mp4.c_str()), nullptr};
+        int rc = -1;
+        const pid_t pid = fork();
+        if (pid == 0) {
+          execvp("ffmpeg", argv);
+          _exit(127);
+        } else if (pid > 0) {
+          int st = 0;
+          while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+          if (WIFEXITED(st)) rc = WEXITSTATUS(st);
+        }
+        if (rc == 0 && rename(tmp_mp4.c_str(), mp4_path_.c_str()) == 0) {
+          LOGI("[rga_sink] ffmpeg 封装成功 -> %s\n", mp4_path_.c_str());
+          unlink(raw_path_.c_str());
+        } else {
+          LOGI("[rga_sink] ffmpeg 封装失败 rc=%d (裸流保留 %s)\n", rc, raw_path_.c_str());
+          unlink(tmp_mp4.c_str());
+        }
       }
     }
     rtsp_.close();
@@ -369,7 +399,7 @@ class RgaSink {
     for (auto& kv : src_handles_) releasebuffer_handle(kv.second);
     src_handles_.clear();
   }
-  uint64_t frames() const { return frames_; }
+  uint64_t frames() const { return frames_.load(); }
   uint64_t fails() const { return fail_.load(); }
 
   // 标签开关(setup 前/后均可调;setup 时才真正初始化字库)
@@ -460,7 +490,7 @@ class RgaSink {
     if (eos) {
       std::vector<uint8_t> tail;
       enc_.encode_fd(nv12_buf_[0].fd(), nv12_buf_[0].size(), tail, true);
-      if (!tail.empty()) write_packet(tail, (int64_t)frames_, false);
+      if (!tail.empty()) write_packet(tail, (int64_t)frames_.load(), false);
     }
   }
 
@@ -609,7 +639,7 @@ class RgaSink {
   bool label_en_ = false;
   int lb_big_ = 20, lb_small_ = 14, lb_alpha_ = 180;
   std::unique_ptr<TextCache> tc_;
-  uint64_t frames_ = 0;
+  std::atomic<uint64_t> frames_{0};
   std::atomic<uint64_t> fail_{0};
   // 异步编码线程:双 nv12 缓冲 + 任务队列
   struct EncJob { int slot; int64_t pts; };

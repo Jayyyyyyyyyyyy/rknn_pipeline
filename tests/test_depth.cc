@@ -99,7 +99,18 @@ static void test_continuous_buckets() {
   CHECK(near(box_depth_meters(dv, 0, 0, 199, 199), 5.0f));
 }
 
+static void test_pair_freshness() {
+  const int64_t M = 700000000LL;
+  CHECK(depth_pair_fresh(1000000000LL, 900000000LL, 1000000000LL, M));   // skew100, age100
+  CHECK(depth_pair_fresh(1000000000LL, 300000000LL, 1000000000LL, M));   // 边界内
+  CHECK(!depth_pair_fresh(1020000000LL, 300000000LL, 1020000000LL, M));  // skew720 超窗
+  CHECK(!depth_pair_fresh(1000000000LL, 1000000000LL, 1800000000LL, M)); // age800 过期
+  CHECK(!depth_pair_fresh(0, 1000000000LL, 1000000000LL, M));
+  CHECK(!depth_pair_fresh(1000000000LL, 1000000000LL, 1000000000LL, 0));
+}
+
 int main() {
+  test_pair_freshness();
   test_uniform();
   test_letterbox();
   test_nearest_surface();

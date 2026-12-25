@@ -22,6 +22,8 @@ models:
     queue: {depth: 4, drop: oldest}
     npu: {policy: reserved, core: 0}
     conf: 0.25
+    nms: 1                   # 类别内 NMS(去重叠重复框)
+    iou: 0.45
 
   # 暂不使用 pose:注释掉整段即可,其余模型不受影响
   # - name: pose
@@ -86,28 +88,45 @@ nav:                  # 盲道导航决策层(M1:走廊扫描 + 转向/丢失/�
                       # 可行区)。标定:RKNN_NAV_DEBUG=1 回放 -> tools/nav_off_stats.py
     anchor_radius: 0.025  # 减半(原 0.05):锚点半圆更小
     max_angle_deg: 45
-    min_reach_y: 0.10
+    min_reach_y: 0.05     # 近场自适应:允许前视 5% 以上的近场目标(0.10 会拒绝 0.944 浅区)
     band_half: 0.015    # 减半(原 0.03):目标行两侧廊道边线更近
     stride_rows: 2
-    fail_tol: 0.15      # 连通判定的失败行占比容忍:连线小段(<15%)落在线外当噪声忽略,
-                        # 不算"前方走不通";真挡路会连续断大片仍触发偏移
+    fail_tol: 0.05      # 连通判定的失败行占比容忍(收紧:只容零星噪声)
+    max_fail_run: 1     # 连续失败采样行上限:1=只容忍孤立单点;连续2点失败即截断
+    min_anchor_width: 0.02   # 锚点走廊最小宽度(帧宽归一化):仅挡极小碎片;0.06 会误拒
+                             # 0.05~0.07 的正常窄人行道(回放 3502 帧校准)
+    min_overlap_frac: 0.04   # 锚点半圆最小交叠比例(防擦边锁定)
+    min_region_frac: 0.0005  # 锁定连通域最小面积占 mask 比例(防碎片区域;约 205px@640)
     ema_alpha: 0.25     # 目标点 EMA = 全链路唯一平滑源:角度/偏移/提示/显示都由它派生
     angle_min_offset: 0.062  # 角度路径横向下限(=deadband,2σ_robust):低于死区的
                         # "角度证据"是头动误报主源,不信任;截断/障碍路径不受此限
-  offset: {deadband: 0.062, strong: 0.124, exit_ratio: 0.5}
+  offset: {deadband: 0.062, left_deadband: 0.08, strong: 0.124, exit_ratio: 0.5}
+                     # left_deadband:左偏(off<0)进入阈值单独放宽,右偏仍用 deadband
                      # 数据推导(tools/nav_off_stats.py,锚点标定后 found 帧 n=2832):
                      # σ_robust(MAD)=0.0309,分布非正态(重尾,KS 拒绝)→ 稳健统计;
                      # db=2σ(5% 正常帧越线,EMA+持续计时再滤);strong=4σ(强偏分级);
                      # 退出阈值=0.5·db≈1σ(噪声不提前退出,真实回正立即回直行)
-  hysteresis: {lost_enter_ms: 500, lost_exit_ms: 300, stop_enter_ms: 200, stop_exit_ms: 600, stop_hold_ms: 400,
-               veer_prompt_blocked_ms: 300,   # 撞 det 障碍截断:安全相关,快档
-               veer_prompt_angle_ms: 600}     # 角度超限/廊道出域/区域过浅:头动误报
-                     # 主要来源,慢档要求更长持续证据(滤掉摇晃/掩码闪变;退出即时)
-  announce: {min_interval_ms: 1800, stop_repeat_ms: 3000, straight_repeat_ms: 4000, invalid_warn_ms: 2000}
+  temporal:            # 统一时间尺度:观测一致性 + 信任预算 + 连续证据
+    evidence_obs: 2    # 连续坏观测确认故障 / 连续好观测确认恢复
+    median_window: 3   # 2-of-3 中位数离群门控
+    trust_hold_ms: 200 # 单帧/双帧缺测离群沿用上次接受态(coasting,~3 seg周期)
+    jump_max: 0.08     # 目标点单帧跳变离群门限(帧宽/高归一化)
+    drop_ratio: 0.5    # 面积/宽度单帧骤降比例门限(相对中位数)
+    prompt_blocked_obs: 2  # Blocked 强制偏移:连续新观测数(快档 ~132ms)
+    prompt_slow_obs: 3     # Angle/Trunc/Shallow:连续新观测数(慢档 ~200ms)
+  hysteresis: {stop_enter_ms: 200, stop_exit_ms: 600, stop_hold_ms: 400}
+                     # 仅障碍 STOP 危险旁路保留毫秒滞回(深度 3Hz 异步)
+  announce: {min_interval_ms: 1800, stop_repeat_ms: 3000, straight_repeat_ms: 4000}
   stop_dist_m: 4.0            # 正前方障碍距离 <= 此值 -> STOP;侧向障碍只提示偏移
   stop_block: 0.5             # 占道比 >= 此值的宽障碍也算挡路
   obstacle_side_thresh: 0.08  # |障碍中心-走廊中心| <= 帧宽*此值 -> 正前方
   max_result_age_ms: 1000     # seg 结果超过此时长未更新 -> 感知无效
+  depth_sync_max_ms: 700      # 深度-检测采集时间差/深度年龄上限(ms);超窗清空旧距离标未知
+  det_max_age_ms: 500         # 检测结果最大年龄(ms);过期视为感知无效 fail-closed
+  det_pair_wait_ms: 80        # seg 新帧等待同采集帧 det 的最长时间(防错帧组合抖动)
+  seg_min_margin: 120         # seg 锁定区域采样 margin 均值下限(0..255):正常回放 p01=185,
+                            # 窄区域采样少时正常值可到 136~170;120≈logit margin 1.88,
+                            # 低置信(失焦/碎片)仍会触发 SensorWarn;0=关闭
 
 audio:                # 导航提示音(3.5mm 耳机口 ES8388):nav 事件 -> assets/alerts/*.wav
   enable: true

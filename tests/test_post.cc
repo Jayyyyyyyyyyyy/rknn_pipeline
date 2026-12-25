@@ -52,19 +52,20 @@ int main() {
   std::fprintf(stderr, "%s", post.describe().c_str());
 
   std::vector<Det> dets;
+  // 默认自动:检测布局 NMS 开启,相邻重复框被去掉 -> 2 个
   post.run(outs, lb, dets);
-  CHECK(dets.size() == 3);
+  CHECK(dets.size() == 2);
   CHECK(dets[0].cls == 5 && near_(dets[0].score, 0.90f, 0.01f));
   // stride32 (h=10,w=12): x1=(12.5-2)*32=336 -> 336*3=1008 ; y1=(10.5-2)*32=272 -> (272-140)*3=396
   CHECK(near_(dets[0].x1, 1008, 4)); CHECK(near_(dets[0].y1, 396, 4));
   CHECK(near_(dets[0].x2, 1488, 4)); CHECK(near_(dets[0].y2, 876, 4));
-  CHECK(dets[2].cls == 1);
+  CHECK(dets[1].cls == 1);
 
-  cfg.nms = true; CHECK(post.setup(metas, S, S, cfg, &err));
+  cfg.nms = false; CHECK(post.setup(metas, S, S, cfg, &err));
   post.run(outs, lb, dets);
-  CHECK(dets.size() == 2);
+  CHECK(dets.size() == 3);  // 显式关闭才保留重复框
 
-  cfg.nms = false; cfg.topk = 1; CHECK(post.setup(metas, S, S, cfg, &err));
+  cfg.nms = true; cfg.topk = 1; CHECK(post.setup(metas, S, S, cfg, &err));
   post.run(outs, lb, dets);
   CHECK(dets.size() == 1 && dets[0].cls == 5);
 
@@ -73,7 +74,7 @@ int main() {
   for (size_t i = 0; i < metas.size(); ++i) if (metas[i].c != 1) { m6.push_back(metas[i]); o6.push_back(outs[i]); }
   CHECK(post.setup(m6, S, S, cfg, &err));
   post.run(o6, lb, dets);
-  CHECK(dets.size() == 3);
+  CHECK(dets.size() == 2);  // NMS 开启:重复框被合并
 
   // ---------------- SPLIT2 / CONCAT(输入 64x64,锚点数 8*8+4*4+2*2=84,letterbox 为恒等)----------------
   {

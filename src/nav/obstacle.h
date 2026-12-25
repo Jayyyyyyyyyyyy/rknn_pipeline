@@ -16,7 +16,8 @@
 // 只保留与走廊有交叠或位于正前方的障碍;pose 关键点框(nk>0)跳过。
 inline int nav_fuse_obstacles(const PathMaskView& v, int path_class,
                               const std::vector<Det>& dets, const CorridorResult& c,
-                              float side_thresh, NavObstacle* out, int max_out) {
+                              float side_thresh, NavObstacle* out, int max_out,
+                              float stop_block = 0.5f) {
   if (!out || max_out <= 0) return 0;
   const PathMaskBounds b = nav_mask_bounds(v);
   if (!b.ok()) return 0;
@@ -55,6 +56,24 @@ inline int nav_fuse_obstacles(const PathMaskView& v, int path_class,
     if (n < 16) cand[n++] = o;
   }
 
+  // 槽位超过 max_out 时按危险度保留:未知距离(尤其中心/高占道)优先,
+  // 避免 4 个近距槽被远处已知框占满而丢掉 fail-closed 的未知阻挡框;
+  // 选出的集合仍按距离由近到远输出(未知距离排最后,保持既有语义)。
+  if (n > max_out) {
+    auto hazard = [&](const NavObstacle& o) {
+      const bool block = o.side == NavSide::Center ||
+                         (stop_block > 0.f && o.block_ratio >= stop_block);
+      return (block ? 2 : 0) + (o.dist_m < 0.f ? 1 : 0);
+    };
+    std::sort(cand, cand + n, [&](const NavObstacle& a, const NavObstacle& b) {
+      const int ha = hazard(a), hb = hazard(b);
+      if (ha != hb) return ha > hb;
+      const float da = a.dist_m >= 0.f ? a.dist_m : 1e9f;
+      const float db = b.dist_m >= 0.f ? b.dist_m : 1e9f;
+      return da < db;
+    });
+    n = max_out;
+  }
   std::sort(cand, cand + n, [](const NavObstacle& a, const NavObstacle& b) {
     const float da = a.dist_m >= 0.f ? a.dist_m : 1e9f;
     const float db = b.dist_m >= 0.f ? b.dist_m : 1e9f;

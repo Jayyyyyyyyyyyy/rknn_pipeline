@@ -61,9 +61,11 @@ struct NavLineParams {
   int stride_rows = 2;        // 连线校验的 mask 行采样步长
   float min_reach_y = 0.10f;  // 目标点距锚点行最小前视深度(原图归一化 y 差;更近不选)
   int anchor_skip_px = 0;     // 锚点半圆半径(mask 像素):半圆内的行不要求落在锁定区域内
-  float fail_ratio_tol = 0.15f;  // 连通判定的失败行占比容忍:掩码边缘噪声/小缺口只断
+  float fail_ratio_tol = 0.05f;  // 连通判定的失败行占比容忍:掩码边缘噪声/小缺口只断
                                  // 零星几行(<tol)不算截断;真障碍/真断路连续断大片
                                  // 远超 tol。0 = 每行都必须落在线内
+  int max_fail_run = 1;          // 连续失败采样行上限:1=只容忍孤立单点;>=2 连续失败
+                                 // 即判截断,不被总失败占比掩盖
 };
 
 struct NavLineResult {
@@ -71,6 +73,7 @@ struct NavLineResult {
   bool connected = false;      // 带状走廊全程可行走
   bool obstacle_free = true;   // 连线不与任何 det 框相交
   int rows_total = 0, rows_fail = 0;
+  int max_fail_run_seen = 0;    // 本次连线最长连续失败采样点数(诊断/门槛)
   int block_cls = -1;          // 截断连线的障碍类别(-1=无)
   float angle_deg = 0.f;       // 方向角(右正)
   float margin_min = 1.f;      // 全程最小单侧余量(帧宽归一化)
@@ -105,6 +108,7 @@ inline NavLineResult nav_line_check(const PathMaskView& v, const std::vector<Det
   if (n_rows <= 0) return out;
   const int stride = std::max(1, p.stride_rows);
   int target_run_lo = -1, target_run_hi = -1;
+  int fail_run = 0;
   for (int my = lo_row; my <= hi_row; my += stride) {
     // 锚点半圆内的行不要求落在锁定区域内(半圆本身就是起点范围)
     if (p.anchor_skip_px > 0 && my > myA - p.anchor_skip_px) continue;
@@ -114,8 +118,11 @@ inline NavLineResult nav_line_check(const PathMaskView& v, const std::vector<Det
     ++out.rows_total;
     if (row[mx] != cls) {
       ++out.rows_fail;
+      ++fail_run;
+      if (fail_run > out.max_fail_run_seen) out.max_fail_run_seen = fail_run;
       continue;
     }
+    fail_run = 0;
     int lo = mx, hi = mx;
     while (lo - 1 >= b.cx0 && row[lo - 1] == cls) --lo;
     while (hi + 1 <= b.cx1 && row[hi + 1] == cls) ++hi;
@@ -131,7 +138,8 @@ inline NavLineResult nav_line_check(const PathMaskView& v, const std::vector<Det
   // 真障碍/真断路会连续断大片(远超 tol)。tol<=0 = 旧行为(每行都必须落在线内)
   out.connected =
       out.rows_total <= 0 ||
-      (float)out.rows_fail <= p.fail_ratio_tol * (float)out.rows_total;
+      ((float)out.rows_fail <= p.fail_ratio_tol * (float)out.rows_total &&
+       out.max_fail_run_seen <= std::max(1, p.max_fail_run));
 
   // 目标行处带宽(overlay 画带用):连线点两侧 min(band, run/2)
   {
@@ -173,6 +181,28 @@ inline NavLineResult nav_line_check(const PathMaskView& v, const std::vector<Det
   }
   out.ok = out.connected && out.obstacle_free;
   return out;
+}
+
+// 区域锁定质量门:区域/走廊必须达到最小宽度、半圆交叠、区域面积,防极小掩码碎片
+// 或擦边锁定驱动导航。纯函数,便于单测;阈值来自现场回放分布标定。
+struct RegionQuality {
+  bool ok = false;
+  float anchor_width = 0.f;
+  float overlap_frac = 0.f;
+  float region_frac = 0.f;
+};
+
+inline RegionQuality nav_check_region_quality(const RegionLock& rl, const CorridorResult& c,
+                                              int mask_w, int mask_h, float min_anchor_width,
+                                              float min_overlap_frac, float min_region_frac) {
+  RegionQuality q;
+  q.anchor_width = c.found ? (c.anchor_hi - c.anchor_lo) : 0.f;
+  q.overlap_frac = rl.anchor_px > 0 ? (float)rl.overlap_px / (float)rl.anchor_px : 0.f;
+  const float area = (float)std::max(1, mask_w) * (float)std::max(1, mask_h);
+  q.region_frac = (float)rl.region_px / area;
+  q.ok = rl.found && c.found && q.anchor_width >= min_anchor_width &&
+         q.overlap_frac >= min_overlap_frac && q.region_frac >= min_region_frac;
+  return q;
 }
 
 // 引导结果:offset_norm = 目标 x - 锚点中心 x(帧宽归一化,右正)。

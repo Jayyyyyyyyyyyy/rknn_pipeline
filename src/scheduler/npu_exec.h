@@ -21,7 +21,7 @@ namespace sched {
 
 class NpuExecutor {
  public:
-  NpuExecutor(Monitor& mon, TraceRing* ring) : mon_(mon), ring_(ring) {}
+  explicit NpuExecutor(Monitor& mon) : mon_(mon) {}
 
   bool start(std::vector<std::shared_ptr<ModelSession>> sessions,
              std::map<uint32_t, BoundedQueue<NpuJob>*> in_qs,
@@ -41,7 +41,8 @@ class NpuExecutor {
       if (it != in_qs_.end()) q = it->second;
       // 避开 cpu_ids[0](sink 线程):core 5/6/7 分给各模型专职 worker
       const int cpu = cpu_ids ? cpu_ids[1 + (int)(i % 3)] : -1;
-      workers_.emplace_back([this, s, q, cpu] { worker(s, q, cpu); });
+      TraceRing* ring = mon_.make_ring(2048);  // 每 worker 独立 ring(真 SPSC)
+      workers_.emplace_back([this, s, q, cpu, ring] { worker(s, q, cpu, ring); });
     }
     return true;
   }
@@ -55,7 +56,7 @@ class NpuExecutor {
   }
 
  private:
-  void worker(ModelSession* s, BoundedQueue<NpuJob>* in, int cpu_id) {
+  void worker(ModelSession* s, BoundedQueue<NpuJob>* in, int cpu_id, TraceRing* ring) {
     if (cpu_id >= 0) ThreadPool::pin_cpu(cpu_id);
     while (running_.load()) {
       if (!in) break;
@@ -65,11 +66,13 @@ class NpuExecutor {
       TraceRecord r = j.trace;
       r.npu_core = (int8_t)-1;
       r.t_infer_start = now_ns();
-      bool ok = s->run_and_snapshot();
+      auto snap = s->acquire_snap();
+      bool ok = s->run_and_snapshot(snap.get());
       r.t_infer_end = now_ns();
       if (!ok) {
+        s->release_snap(std::move(snap));
         r.drop_reason = 4;
-        ring_->push(r);
+        ring->push(r);
         j.frame.release();
         continue;
       }
@@ -80,11 +83,13 @@ class NpuExecutor {
       p.trace = r;
       p.session = s;
       p.infer_ok = true;
+      p.snap = std::move(snap);
       // frame 引用移交给 post? post 不需要帧数据(检测结果不带图),release 掉
       j.frame.release();
       if (!out_->push(std::move(p))) {
+        s->release_snap(std::move(p.snap));
         r.drop_reason = 1;
-        ring_->push(r);
+        ring->push(r);
       }
     }
   }
@@ -92,7 +97,6 @@ class NpuExecutor {
  public:
   std::atomic<bool> running_{false};
   Monitor& mon_;
-  TraceRing* ring_;
   BoundedQueue<PostJob>* out_ = nullptr;
   std::map<uint32_t, BoundedQueue<NpuJob>*> in_qs_;
   std::vector<std::shared_ptr<ModelSession>> sessions_;
